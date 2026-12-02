@@ -104,17 +104,19 @@ package final class Zenz {
     init(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig()) throws {
         self.resourceURL = resourceURL
         self.deviceConfig = deviceConfig
+        // macOS 13〜15 の path(percentEncoded:) は相対 URL を baseURL に対して解決しない。
+        let absoluteURL = resourceURL.absoluteURL
         do {
             #if canImport(Darwin)
             if #available(iOS 16, macOS 13, *) {
-                self.zenzContext = try ZenzContext.createContext(path: resourceURL.path(percentEncoded: false), deviceConfig: deviceConfig)
+                self.zenzContext = try ZenzContext.createContext(path: absoluteURL.path(percentEncoded: false), deviceConfig: deviceConfig)
             } else {
                 // this is not percent-encoded
-                self.zenzContext = try ZenzContext.createContext(path: resourceURL.path, deviceConfig: deviceConfig)
+                self.zenzContext = try ZenzContext.createContext(path: absoluteURL.path, deviceConfig: deviceConfig)
             }
             #else
             // this is not percent-encoded
-            self.zenzContext = try ZenzContext.createContext(path: resourceURL.path, deviceConfig: deviceConfig)
+            self.zenzContext = try ZenzContext.createContext(path: absoluteURL.path, deviceConfig: deviceConfig)
             #endif
             debug("Loaded model \(resourceURL.lastPathComponent)")
         } catch {
