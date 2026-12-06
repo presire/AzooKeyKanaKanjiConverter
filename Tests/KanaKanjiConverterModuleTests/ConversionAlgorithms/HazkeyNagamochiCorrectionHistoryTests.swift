@@ -38,6 +38,30 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
         XCTAssertThrowsError(try NagamochiCorrectionHistory(root: root, model: model, backendID: "a/b"))
     }
 
+    /// モデルの指紋はプロセスの中で使い回し、内容を書き換えたモデルでは計算し直す
+    func testFingerprintIsReusedUntilModelChanges() throws {
+        let root = try makeRoot()
+        let model = root.appendingPathComponent("model.gguf")
+        try Data("abc".utf8).write(to: model)
+        let identity = try XCTUnwrap(NagamochiCorrectionHistory.FileIdentity(model))
+        let id = NagamochiCorrectionHistory.llamaStateBackendID
+        _ = try NagamochiCorrectionHistory(root: root, model: model, backendID: id)
+        XCTAssertEqual(NagamochiCorrectionHistory.FingerprintCache.shared.value(for: identity),
+                       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        // 同じ大きさの内容へ書き換えると、同一性が変わり新しい指紋の保存先を使う
+        // (ファイル時刻の刻みは数ミリ秒のことがあるため、少し待ってから書き換える)
+        Thread.sleep(forTimeInterval: 0.05)
+        let handle = try FileHandle(forWritingTo: model)
+        try handle.write(contentsOf: Data("abd".utf8))
+        try handle.close()
+        XCTAssertNotEqual(NagamochiCorrectionHistory.FileIdentity(model), identity)
+        let store = try NagamochiCorrectionHistory(root: root, model: model, backendID: id)
+        try store.store(term: term("かたがく", "型学"), aliases: [], context: .init(.v3(.init())), state: Data([1]), position: 3)
+        XCTAssertEqual(NagamochiCorrectionHistory.storedDirectories(root: root).map { $0.deletingLastPathComponent().lastPathComponent },
+                       ["a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9"])
+    }
+
     /// 別名に一致した記録も消し、1件も消さないときは索引を書き換えない
     func testForgetMatchesAliasesAndKeepsIndexWhenNothingMatches() throws {
         let root = try makeRoot()

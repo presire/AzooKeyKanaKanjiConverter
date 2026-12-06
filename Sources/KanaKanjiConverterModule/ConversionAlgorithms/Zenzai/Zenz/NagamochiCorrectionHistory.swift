@@ -294,7 +294,107 @@ final class NagamochiCorrectionHistory {
     }
 
     private static func fingerprint(file: URL) throws -> String {
-        try self.digest(Data(contentsOf: file, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()
+        // [Hazkey Community Patch] 同じファイルの指紋はプロセスの中で使い回す (79MBのモデルで約200msかかるため)
+        let before = FileIdentity(file)
+        if let before, let cached = FingerprintCache.shared.value(for: before) {
+            return cached
+        }
+        let value = try self.digest(Data(contentsOf: file, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()
+        // 読み込み中に書き換えられたファイルの指紋は覚えない
+        if let before, FileIdentity(file) == before {
+            FingerprintCache.shared.store(value, for: before)
+        }
+        return value
+    }
+
+    /// 指紋を使い回してよいかを判定するためのファイルの同一性
+    ///
+    /// 内容を書き換えると更新時刻か状態変更時刻が変わるため、両方が同じなら同じ内容とみなす
+    ///
+    /// - Note: [Hazkey Community Patch]
+    struct FileIdentity: Hashable {
+        /// デバイス番号
+        let device: UInt64
+        /// iノード番号
+        let inode: UInt64
+        /// ファイルサイズ (バイト)
+        let size: Int64
+        /// 更新時刻 (秒とナノ秒)
+        let modified: [Int]
+        /// 状態変更時刻 (秒とナノ秒。利用者が任意の値へ戻せない)
+        let changed: [Int]
+
+        /// ファイルの同一性を読み取る (シンボリックリンクは辿る)
+        ///
+        /// - Parameter url: 対象のファイル
+        /// - Returns: ファイルの同一性 (読み取れないとき、対応しない環境ではnil)
+        init?(_ url: URL) {
+            #if os(macOS) || canImport(Glibc)
+            var info = stat()
+            guard url.isFileURL, stat(url.path, &info) == 0 else { return nil }
+            self.device = UInt64(info.st_dev)
+            self.inode = UInt64(info.st_ino)
+            self.size = Int64(info.st_size)
+            #if os(macOS)
+            self.modified = [Int(info.st_mtimespec.tv_sec), Int(info.st_mtimespec.tv_nsec)]
+            self.changed = [Int(info.st_ctimespec.tv_sec), Int(info.st_ctimespec.tv_nsec)]
+            #else
+            self.modified = [Int(info.st_mtim.tv_sec), Int(info.st_mtim.tv_nsec)]
+            self.changed = [Int(info.st_ctim.tv_sec), Int(info.st_ctim.tv_nsec)]
+            #endif
+            #else
+            return nil
+            #endif
+        }
+    }
+
+    /// プロセスの中だけで指紋を覚えておく表 (ファイルには保存しない)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    final class FingerprintCache: @unchecked Sendable {
+        /// 共有インスタンス
+        static let shared = FingerprintCache()
+        /// 覚えておく指紋の上限
+        static let capacity = 8
+
+        /// 表の読み書きを直列化する錠
+        private let lock = NSLock()
+        /// ファイルの同一性ごとの指紋
+        private var values: [FileIdentity: String] = [:]
+
+        /// 覚えている指紋を返す
+        ///
+        /// - Parameter identity: ファイルの同一性
+        /// - Returns: 指紋 (覚えていないときはnil)
+        func value(for identity: FileIdentity) -> String? {
+            self.lock.withLock { self.values[identity] }
+        }
+
+        /// 指紋を覚える
+        ///
+        /// 上限を超えるときは全て忘れてから覚える
+        ///
+        /// - Parameters:
+        ///   - value: 指紋
+        ///   - identity: ファイルの同一性
+        func store(_ value: String, for identity: FileIdentity) {
+            self.lock.withLock {
+                if self.values[identity] == nil && self.values.count >= Self.capacity {
+                    self.values.removeAll()
+                }
+                self.values[identity] = value
+            }
+        }
+
+        /// 覚えている件数 (試験用)
+        var count: Int {
+            self.lock.withLock { self.values.count }
+        }
+
+        /// 全て忘れる (試験用)
+        func removeAll() {
+            self.lock.withLock { self.values.removeAll() }
+        }
     }
 
     private static func digest(_ data: Data) throws -> Data {
