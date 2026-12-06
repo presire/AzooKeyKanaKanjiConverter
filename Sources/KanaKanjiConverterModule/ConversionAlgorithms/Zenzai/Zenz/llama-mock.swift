@@ -65,7 +65,23 @@ package func llama_memory_seq_rm(_: llama_memory_t?, _: llama_seq_id, _: llama_p
 /// シーケンス間でKVキャッシュを複写する (実llama.cppの同名関数に対応するモック)
 package func llama_memory_seq_cp(_: llama_memory_t?, _: llama_seq_id, _: llama_seq_id, _: llama_pos, _: llama_pos) {}
 /// シーケンスのKVキャッシュ最大位置を返す (実llama.cppの同名関数に対応するモック)
-package func llama_memory_seq_pos_max(_: llama_memory_t?, _: llama_seq_id) -> Int { unimplemented() }
+///
+/// 実llama.cppと同じくllama_posを返し、空のシーケンスを表す-1を既定値にする
+///
+/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+package func llama_memory_seq_pos_max(_: llama_memory_t?, _: llama_seq_id) -> llama_pos { -1 }
+/// シーケンスの状態の保存に要るバイト数を返す (実llama.cppの同名関数に対応するモック)
+///
+/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+package func llama_state_seq_get_size(_: llama_context, _: llama_seq_id) -> Int { 0 }
+/// シーケンスの状態をバッファへ書き出す (実llama.cppの同名関数に対応するモック)
+///
+/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+package func llama_state_seq_get_data(_: llama_context, _: UnsafeMutablePointer<UInt8>?, _: Int, _: llama_seq_id) -> Int { 0 }
+/// バッファからシーケンスの状態を読み込む (実llama.cppの同名関数に対応するモック)
+///
+/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+package func llama_state_seq_set_data(_: llama_context, _: UnsafePointer<UInt8>?, _: Int, _: llama_seq_id) -> Int { 0 }
 
 package struct llama_batch {
     package var token: [llama_token]

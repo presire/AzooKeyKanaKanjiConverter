@@ -1000,6 +1000,20 @@ final class ZenzContext {
     private let n_len: Int32 = 512
     private let evalSeqId: llama_seq_id = 0
     private let inputPredictionSeqId: llama_seq_id = 1
+    /// 選んだ訂正履歴の状態を置くシーケンス (再帰型モデルのみ)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private let historySeqId: llama_seq_id = 2
+    /// 訂正履歴の状態を作る作業用のシーケンス (再帰型モデルのみ)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private let correctionStagingSeqId: llama_seq_id = 3
+    /// 履歴用シーケンスへ読み込んだ訂正履歴 (IDと次に読ませる位置)
+    ///
+    /// 評価用シーケンスはこの状態の続きから推論する
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private var history: (id: UUID, position: Int)?
 
     /// 共有モデルと構築済みコンテキストからZenzContextを作る
     ///
@@ -1272,6 +1286,8 @@ final class ZenzContext {
         )
         self.prevInputBySeq = [:]
         self.richLogitsRows.release()
+        // [Hazkey Community Patch] 作り直したコンテキストには訂正履歴の状態が無い
+        self.history = nil
     }
 
     /// 再帰型モデルの状態を続きから読ませられる接頭辞の長さを決める
@@ -1301,6 +1317,8 @@ final class ZenzContext {
     ///
     /// 続きから読ませられないときはシーケンスを全て消して先頭から読ませる
     ///
+    /// 評価用シーケンスは、訂正履歴を選んでいればその状態を複写してから続きの位置で読ませる
+    ///
     /// リッチ評価のロジット行の使い回しとシーケンス間の複写は行わない
     ///
     /// 読ませるのに失敗したときはシーケンスを全て消し、直前の入力の記録も捨てる (途中まで進んだ状態を再利用しないため)
@@ -1324,6 +1342,12 @@ final class ZenzContext {
             return nil
         }
         let memory = llama_get_memory(self.context)
+        // [Hazkey Community Patch] 訂正履歴の続きから読ませる長さ (評価用シーケンスのみ)
+        let historyLength = seqId == self.evalSeqId ? self.history?.position ?? 0 : 0
+        guard historyLength <= Int(Int32.max) - tokens.count else {
+            debug("error: the correction history position overflows")
+            return nil
+        }
         let prefixCount = Self.recurrentContinuation(
             previous: self.prevInputBySeq[seqId] ?? [],
             current: tokens,
@@ -1335,10 +1359,18 @@ final class ZenzContext {
                 debug("error: could not clear the recurrent state of sequence \(seqId)")
                 return nil
             }
+            if historyLength > 0 {
+                llama_memory_seq_cp(memory, self.historySeqId, seqId, 0, -1)
+                guard llama_memory_seq_pos_max(memory, seqId) == llama_pos(historyLength - 1) else {
+                    debug("error: could not copy the correction history to sequence \(seqId)")
+                    _ = llama_memory_seq_rm(memory, seqId, 0, -1)
+                    return nil
+                }
+            }
         }
         self.batch.n_tokens = 0
         for i in tokens.indices.dropFirst(prefixCount) {
-            llama_batch_add(&self.batch, tokens[i], Int32(i), [seqId], logits: logitsStart <= i)
+            llama_batch_add(&self.batch, tokens[i], Int32(historyLength + i), [seqId], logits: logitsStart <= i)
         }
         guard llama_decode(self.context, self.batch) == 0 else {
             debug("llama_decode() failed for the recurrent model")
@@ -1359,37 +1391,166 @@ final class ZenzContext {
         return llama_get_logits(self.context)
     }
 
-    /// 訂正履歴の状態を作る (Linuxでは未対応)
+    /// 訂正を読ませた再帰型モデルの状態を作る
     ///
-    /// Linuxの直接llama.cpp経路は訂正履歴の状態の保存と復元を実装していないため、常にnilを返して訂正履歴を使わない
+    /// 同じ訂正の直前の状態があればその続きから、無ければ先頭から訂正の記録を読ませ、作業用シーケンスの状態を書き出す
+    ///
+    /// 作業用シーケンスは成功・失敗のどちらでも消して返す
     ///
     /// - Parameters:
     ///   - term: 記録する訂正
-    ///   - previous: 直前の訂正履歴
-    ///   - store: 訂正履歴の保存先
-    /// - Returns: 常にnil
+    ///   - previous: 同じ訂正と文脈の直前の記録
+    ///   - store: 直前の記録の状態を読む訂正履歴
+    /// - Returns: 状態と次に読ませる位置 (失敗時と再帰型でないモデルではnil)
     ///
-    /// - Note: [Hazkey Community Patch] 上流のNeuralRuntime経路の代わり
+    /// - Note: [Hazkey Community Patch] 上流のNeuralRuntime経路をllama.cppの直接呼び出しへ移植
     func makeCorrectionCheckpoint(
-        term _: NagamochiCorrectionTerm,
-        previous _: NagamochiCorrectionHistory.Entry?,
-        store _: NagamochiCorrectionHistory
+        term: NagamochiCorrectionTerm,
+        previous: NagamochiCorrectionHistory.Entry?,
+        store: NagamochiCorrectionHistory
     ) -> (state: Data, position: Int)? {
-        nil
+        let sequence = self.correctionStagingSeqId
+        guard self.isRecurrent, self.clearSequence(sequence) else { return nil }
+        defer { _ = self.clearSequence(sequence) }
+        var start = 0
+        if let previous, let state = store.load(previous),
+           self.restoreSequence(state, into: sequence),
+           self.sequencePosition(sequence) == previous.position - 1 {
+            start = previous.position
+        } else {
+            guard self.clearSequence(sequence) else { return nil }
+        }
+        let record = ZenzPromptBuilder.correctionHistoryRecord(reading: term.reading, surface: term.surface)
+        let tokens = self.encode(record, addBOS: start == 0, addEOS: true)
+        guard !tokens.isEmpty, tokens.count <= Int(self.n_len),
+              start <= Int(Int32.max) - tokens.count - Int(self.n_len),
+              self.decodeSequence(tokens, position: start, seqId: sequence),
+              let state = self.snapshotSequence(sequence) else { return nil }
+        return (state, start + tokens.count)
     }
 
-    /// 訂正履歴の状態を選ぶ (Linuxでは未対応)
+    /// 変換に使う訂正履歴の状態を履歴用シーケンスへ読み込む
     ///
-    /// 訂正履歴を使わないため、常にnilを返して履歴なしの状態のまま推論する
+    /// 選んだ記録が読み込み済みなら何もしない
+    ///
+    /// 切り替えるときは評価用シーケンスも消し、次の推論で新しい状態から読ませ直す
     ///
     /// - Parameters:
-    ///   - entry: 選ぶ訂正履歴
-    ///   - store: 訂正履歴の保存先
-    /// - Returns: 常にnil
+    ///   - entry: 使う記録 (nilなら訂正履歴を使わない)
+    ///   - store: 記録の状態を読む訂正履歴
+    /// - Returns: 読み込んだ記録のID (使わないときと失敗時はnil)
     ///
-    /// - Note: [Hazkey Community Patch] 上流のNeuralRuntime経路の代わり
-    func selectCorrectionCheckpoint(_: NagamochiCorrectionHistory.Entry?, store _: NagamochiCorrectionHistory?) -> UUID? {
-        nil
+    /// - Note: [Hazkey Community Patch] 上流のNeuralRuntime経路をllama.cppの直接呼び出しへ移植
+    func selectCorrectionCheckpoint(_ entry: NagamochiCorrectionHistory.Entry?, store: NagamochiCorrectionHistory?) -> UUID? {
+        guard self.isRecurrent else { return nil }
+        if entry?.id == self.history?.id { return self.history?.id }
+        self.history = nil
+        self.prevInputBySeq[self.evalSeqId] = nil
+        guard self.clearSequence(self.evalSeqId) else {
+            // 消せないシーケンスが残ると状態がずれるため、全シーケンスを消す
+            self.clearAllSequences()
+            return nil
+        }
+        guard self.clearSequence(self.historySeqId) else {
+            self.clearAllSequences()
+            return nil
+        }
+        guard let entry, let state = store?.load(entry),
+              self.restoreSequence(state, into: self.historySeqId),
+              self.sequencePosition(self.historySeqId) == entry.position - 1 else {
+            _ = self.clearSequence(self.historySeqId)
+            return nil
+        }
+        self.history = (entry.id, entry.position)
+        return entry.id
+    }
+
+    /// シーケンスの状態を全て消す
+    ///
+    /// - Parameter seqId: 消すシーケンス
+    /// - Returns: 消せたかどうか
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private func clearSequence(_ seqId: llama_seq_id) -> Bool {
+        llama_memory_seq_rm(llama_get_memory(self.context), seqId, 0, -1)
+    }
+
+    /// 再帰型モデルの全シーケンスと関連する記録を消す
+    ///
+    /// シーケンスを消せなかったときの後始末に使う
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private func clearAllSequences() {
+        let memory = llama_get_memory(self.context)
+        for seqId in [self.evalSeqId, self.inputPredictionSeqId, self.historySeqId, self.correctionStagingSeqId] {
+            _ = llama_memory_seq_rm(memory, seqId, 0, -1)
+        }
+        self.prevInputBySeq = [:]
+        self.history = nil
+    }
+
+    /// シーケンスの最後の位置を返す
+    ///
+    /// - Parameter seqId: 調べるシーケンス
+    /// - Returns: 最後の位置 (空なら-1)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private func sequencePosition(_ seqId: llama_seq_id) -> Int {
+        Int(llama_memory_seq_pos_max(llama_get_memory(self.context), seqId))
+    }
+
+    /// トークン列を指定した位置からシーケンスへ読ませる
+    ///
+    /// ロジットは使わないため最後のトークンだけで計算する
+    ///
+    /// - Parameters:
+    ///   - tokens: 読ませるトークン列 (バッチの大きさ以下)
+    ///   - position: 先頭のトークンの位置
+    ///   - seqId: 読ませるシーケンス
+    /// - Returns: 読ませられたかどうか
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private func decodeSequence(_ tokens: [llama_token], position: Int, seqId: llama_seq_id) -> Bool {
+        guard !tokens.isEmpty, tokens.count <= Int(self.n_len) else { return false }
+        self.batch.n_tokens = 0
+        for (offset, token) in tokens.enumerated() {
+            llama_batch_add(&self.batch, token, llama_pos(position + offset), [seqId], logits: offset == tokens.count - 1)
+        }
+        return llama_decode(self.context, self.batch) == 0
+    }
+
+    /// シーケンスの状態を書き出す
+    ///
+    /// - Parameter seqId: 書き出すシーケンス
+    /// - Returns: 状態のバイト列 (空・上限超え・書き出し失敗のときはnil)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private func snapshotSequence(_ seqId: llama_seq_id) -> Data? {
+        let size = llama_state_seq_get_size(self.context, seqId)
+        guard size > 0, size <= NagamochiCorrectionHistory.maxStateSize else { return nil }
+        var data = Data(count: size)
+        let written = data.withUnsafeMutableBytes {
+            llama_state_seq_get_data(self.context, $0.bindMemory(to: UInt8.self).baseAddress, size, seqId)
+        }
+        return written == size ? data : nil
+    }
+
+    /// 書き出した状態をシーケンスへ読み込む
+    ///
+    /// llama.cppの状態形式が変わって読めないときは0が返るため、読み込んだバイト数で成否を判定する
+    ///
+    /// - Parameters:
+    ///   - state: 書き出した状態
+    ///   - seqId: 読み込むシーケンス
+    /// - Returns: 全て読み込めたかどうか
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    private func restoreSequence(_ state: Data, into seqId: llama_seq_id) -> Bool {
+        guard !state.isEmpty else { return false }
+        let read = state.withUnsafeBytes {
+            llama_state_seq_set_data(self.context, $0.bindMemory(to: UInt8.self).baseAddress, state.count, seqId)
+        }
+        return read == state.count
     }
 
     /// リッチ評価で前回計算したロジット行を使い回す計画

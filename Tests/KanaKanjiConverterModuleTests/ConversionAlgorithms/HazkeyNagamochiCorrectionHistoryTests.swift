@@ -1,0 +1,105 @@
+import Foundation
+import XCTest
+@testable import KanaKanjiConverterModule
+
+/// Linuxのllama.cpp直接経路で使う訂正履歴の保存先と削除を確かめる
+///
+/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
+    /// 一時ディレクトリを作り、テストの終了時に消す
+    private func makeRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    /// 読みと表記から語を作る
+    private func term(_ reading: String, _ surface: String) throws -> NagamochiCorrectionTerm {
+        try XCTUnwrap(NagamochiCorrectionTerm(reading: reading, surface: surface))
+    }
+
+    /// 識別子の保存先は「モデルの指紋/識別子」になり、不正な識別子は拒否する
+    func testBackendIDSelectsDirectory() throws {
+        let root = try makeRoot()
+        let model = root.appendingPathComponent("model.gguf")
+        try Data("abc".utf8).write(to: model)
+        let store = try NagamochiCorrectionHistory(
+            root: root, model: model, backendID: NagamochiCorrectionHistory.llamaStateBackendID
+        )
+        try store.store(term: term("かたがく", "型学"), aliases: [], context: .init(.v3(.init())), state: Data([1]), position: 3)
+
+        let expected = root.appendingPathComponent(NagamochiCorrectionHistory.rootDirectoryName)
+            .appendingPathComponent("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            .appendingPathComponent(NagamochiCorrectionHistory.llamaStateBackendID)
+        XCTAssertEqual(NagamochiCorrectionHistory.storedDirectories(root: root).map(\.standardizedFileURL.path),
+                       [expected.standardizedFileURL.path])
+        XCTAssertThrowsError(try NagamochiCorrectionHistory(root: root, model: model, backendID: ".."))
+        XCTAssertThrowsError(try NagamochiCorrectionHistory(root: root, model: model, backendID: "a/b"))
+    }
+
+    /// 別名に一致した記録も消し、1件も消さないときは索引を書き換えない
+    func testForgetMatchesAliasesAndKeepsIndexWhenNothingMatches() throws {
+        let root = try makeRoot()
+        let store = NagamochiCorrectionHistory(directory: root)
+        let context = NagamochiCorrectionHistory.Context(.v3(.init()))
+        try store.store(term: term("かたがく", "型学"), aliases: [term("がく", "学")], context: context, state: Data([1]), position: 3)
+        try store.store(term: term("てすと", "試験"), aliases: [], context: context, state: Data([2]), position: 4)
+        let index = root.appendingPathComponent("index-v1.plist")
+        let before = try Data(contentsOf: index)
+
+        XCTAssertEqual(try store.forget { $0.surface == "存在しない" }, 0)
+        XCTAssertEqual(try Data(contentsOf: index), before)
+        XCTAssertEqual(try store.forget { $0 == (try? self.term("ガク", "学")) }, 1)
+        XCTAssertEqual(store.terms, [try term("テスト", "試験")])
+    }
+
+    /// 全てのモデルの保存先から、読みを正規化して一致した記録を消す
+    func testForgetNagamochiCorrectionsAcrossModels() throws {
+        let root = try makeRoot()
+        let converter = KanaKanjiConverter(dicdataStore: DicdataStore(dictionaryURL: root))
+        XCTAssertEqual(try converter.forgetNagamochiCorrections([(reading: "かたがく", surface: "型学")], directory: root), 0)
+
+        for (index, backend) in ["model-a", "model-b"].enumerated() {
+            let model = root.appendingPathComponent(backend)
+            try Data([UInt8(index)]).write(to: model)
+            let store = try NagamochiCorrectionHistory(root: root, model: model, backendID: "test")
+            try store.store(term: term("かたがく", "型学"), aliases: [], context: .init(.v3(.init())), state: Data([1]), position: 3)
+            // モデルのファイルが無くなった保存先も対象にする
+            try FileManager.default.removeItem(at: model)
+        }
+        XCTAssertEqual(try converter.forgetNagamochiCorrections([(reading: "かたがく", surface: "型学")], directory: root), 2)
+        XCTAssertTrue(NagamochiCorrectionHistory.storedDirectories(root: root).allSatisfy {
+            NagamochiCorrectionHistory(directory: $0).terms.isEmpty
+        })
+    }
+
+    /// Zenzaiが無効なときは記録せず、再帰型モデルを読み込んでいないときは保存先を作らない
+    func testRecordAndResetSkipWithoutRecurrentModel() throws {
+        let root = try makeRoot()
+        let converter = KanaKanjiConverter(dicdataStore: DicdataStore(dictionaryURL: root))
+        let element = DicdataElement(word: "型学", ruby: "カタガク", cid: CIDData.一般名詞.cid, mid: 100, value: -10)
+        let candidate = Candidate(text: "型学", value: -10, composingCount: .inputCount(4), lastMid: 100, data: [element])
+        var options = ConvertRequestOptions(
+            requireJapanesePrediction: .disabled,
+            requireEnglishPrediction: .disabled,
+            keyboardLanguage: .ja_JP,
+            learningType: .inputAndOutput,
+            memoryDirectoryURL: root,
+            sharedContainerURL: root,
+            textReplacer: .empty,
+            specialCandidateProviders: [],
+            metadata: nil
+        )
+        options.zenzaiMode = ConvertRequestOptions.ZenzaiMode.off
+        XCTAssertFalse(try converter.recordNagamochiCorrection(candidate, options: options))
+
+        let mode = ConvertRequestOptions.ZenzaiMode.on(
+            weight: root.appendingPathComponent("missing.gguf"), personalizationMode: nil, correctionHistoryDirectory: root
+        )
+        try converter.resetNagamochiCorrectionHistory(mode)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent(NagamochiCorrectionHistory.rootDirectoryName).path
+        ))
+    }
+}

@@ -126,7 +126,10 @@ public final class KanaKanjiConverter {
     private var activeSessionID = KanaKanjiConverter.defaultSessionID
     /// Zenzaiのためのzenzモデル
     private var zenz: Zenz?
-    private var nagamochiHistory: (directory: URL, model: URL, library: URL, store: NagamochiCorrectionHistory)?
+    /// 開いている訂正履歴 (保存先・モデル・バックエンドの組で使い回す)
+    ///
+    /// - Note: [Hazkey Community Patch] Linuxのllama.cpp直接経路に対応するため、バックエンドはライブラリのURLではなく識別子で持つ
+    private var nagamochiHistory: (directory: URL, model: URL, backend: String, store: NagamochiCorrectionHistory)?
     private var nagamochiSearchDictionary: (terms: Set<NagamochiCorrectionTerm>, state: DicdataStoreState)?
     private var nagamochiMemoizedCheckpointID: UUID?
     /// 完全な入力・文脈・制約をキーにする純粋なメモ化結果。
@@ -233,12 +236,15 @@ public final class KanaKanjiConverter {
     public func recordNagamochiCorrection(
         _ candidate: Candidate, replacing previousCandidate: Candidate? = nil, options: ConvertRequestOptions
     ) throws -> Bool {
-        guard options.learningType.needUpdateMemory, candidate.isLearningTarget,
-              previousCandidate?.text != candidate.text, options.zenzaiMode.backend.isRecurrent,
+        // [Hazkey Community Patch] Zenzaiが無効なときはモデルを読み込まない。
+        // Linuxは通常のZenzai経路で再帰型モデルを使うため、読み込んだモデルで再帰型かどうかを判定する
+        guard options.zenzaiMode.enabled, options.learningType.needUpdateMemory, candidate.isLearningTarget,
+              previousCandidate?.text != candidate.text,
               options.zenzaiMode.correctionHistoryDirectory != nil,
               let term = NagamochiCorrectionTerm(reading: candidate.data.map(\.ruby).joined(), surface: candidate.text),
               let model = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig, backend: options.zenzaiMode.backend),
-              let store = try self.correctionHistory(for: options.zenzaiMode) else { return false }
+              options.zenzaiMode.backend.isRecurrent || model.isRecurrent,
+              let store = try self.correctionHistory(for: options.zenzaiMode, isRecurrent: model.isRecurrent) else { return false }
         let context = NagamochiCorrectionHistory.Context(options.zenzaiMode.versionDependentMode)
         let previous = store.previous(term: term, context: context)
         guard let checkpoint = model.makeCorrectionCheckpoint(term: term, previous: previous, store: store) else { return false }
@@ -254,24 +260,102 @@ public final class KanaKanjiConverter {
 
     /// Removes the persisted Nagamochi history for the weights and backend in mode.
     public func resetNagamochiCorrectionHistory(_ mode: ConvertRequestOptions.ZenzaiMode) throws {
-        guard let store = try self.correctionHistory(for: mode) else { return }
+        // [Hazkey Community Patch] 読み込み済みのモデルが再帰型なら、Linuxのllama.cpp直接経路の履歴も消す
+        guard let store = try self.correctionHistory(for: mode, isRecurrent: self.zenz?.isRecurrent ?? false) else { return }
         try store.clear()
         _ = self.zenz?.selectCorrectionCheckpoint(nil)
         self.nagamochiMemoizedCheckpointID = nil
         self.purgeZenzaiMemoizationCache()
     }
 
-    private func correctionHistory(for mode: ConvertRequestOptions.ZenzaiMode) throws -> NagamochiCorrectionHistory? {
-        guard case let .nagamochi(library) = mode.backend,
-              let directory = mode.correctionHistoryDirectory else { return nil }
+    /// 訂正履歴の保存先を開く
+    ///
+    /// 上流のNagamochiバックエンドはライブラリの指紋で、Linuxのllama.cpp直接経路は状態形式の識別子でバックエンドを区別する
+    ///
+    /// - Parameters:
+    ///   - mode: Zenzaiの設定 (保存先とモデルを含む)
+    ///   - isRecurrent: 読み込んだモデルが再帰型かどうか
+    /// - Returns: 訂正履歴 (保存先が無いときと再帰型でないときはnil)
+    ///
+    /// - Note: [Hazkey Community Patch] Linuxのllama.cpp直接経路に対応
+    private func correctionHistory(for mode: ConvertRequestOptions.ZenzaiMode, isRecurrent: Bool) throws -> NagamochiCorrectionHistory? {
+        guard let directory = mode.correctionHistoryDirectory else { return nil }
+        let backend: String
+        if case let .nagamochi(library) = mode.backend {
+            backend = "library:" + library.path
+        } else if isRecurrent {
+            backend = "id:" + NagamochiCorrectionHistory.llamaStateBackendID
+        } else {
+            return nil
+        }
         if let cached = self.nagamochiHistory,
-           cached.directory == directory, cached.model == mode.weightURL, cached.library == library {
+           cached.directory == directory, cached.model == mode.weightURL, cached.backend == backend {
             cached.store.refresh()
             return cached.store
         }
-        let store = try NagamochiCorrectionHistory(root: directory, model: mode.weightURL, library: library)
-        self.nagamochiHistory = (directory, mode.weightURL, library, store)
+        let store: NagamochiCorrectionHistory
+        if case let .nagamochi(library) = mode.backend {
+            store = try NagamochiCorrectionHistory(root: directory, model: mode.weightURL, library: library)
+        } else {
+            store = try NagamochiCorrectionHistory(
+                root: directory, model: mode.weightURL, backendID: NagamochiCorrectionHistory.llamaStateBackendID
+            )
+        }
+        self.nagamochiHistory = (directory, mode.weightURL, backend, store)
         return store
+    }
+
+    /// 訂正履歴に関するキャッシュを全て捨てる
+    ///
+    /// 保存先の訂正履歴を外部で消したあとに呼ぶと、次の変換で保存先から読み直す
+    ///
+    /// - Note: [Hazkey Community Patch] 学習データの削除と連動させるために追加
+    public func discardNagamochiCorrectionHistoryCache() {
+        self.nagamochiHistory = nil
+        self.nagamochiSearchDictionary = nil
+        self.nagamochiMemoizedCheckpointID = nil
+        _ = self.zenz?.selectCorrectionCheckpoint(nil)
+        self.purgeZenzaiMemoizationCache()
+        for id in self.sessions.keys {
+            self.sessions[id]?.nagamochiCheckpointID = nil
+        }
+    }
+
+    /// 指定した語を含む訂正履歴を保存先から消す
+    ///
+    /// 保存先の全てのモデル・バックエンドの訂正履歴を調べ、記録した訂正または別名の読みと表記が一致する記録を消す
+    ///
+    /// 1件以上消したときは訂正履歴のキャッシュも捨てる
+    ///
+    /// - Parameters:
+    ///   - terms: 消す語の読みと表記 (読みはカタカナへ正規化して比べる)
+    ///   - directory: 訂正履歴の保存先 (学習データのディレクトリ)
+    /// - Returns: 消した記録の件数
+    /// - Throws: 訂正履歴を書き換えられなかったとき (残りの保存先も処理してから最初のエラーを投げる)
+    ///
+    /// - Note: [Hazkey Community Patch] 学習データの削除と連動させるために追加
+    @discardableResult
+    public func forgetNagamochiCorrections(_ terms: [(reading: String, surface: String)], directory: URL) throws -> Int {
+        let targets = Set(terms.map { (NagamochiCorrectionTerm.normalize($0.reading), $0.surface) }.map { "\($0.0)\u{0}\($0.1)" })
+        guard !targets.isEmpty else { return 0 }
+        var removed = 0
+        var firstError: (any Error)?
+        for historyDirectory in NagamochiCorrectionHistory.storedDirectories(root: directory) {
+            do {
+                removed += try NagamochiCorrectionHistory(directory: historyDirectory).forget {
+                    targets.contains("\($0.reading)\u{0}\($0.surface)")
+                }
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        if removed > 0 {
+            self.discardNagamochiCorrectionHistoryCache()
+        }
+        if let firstError {
+            throw firstError
+        }
+        return removed
     }
 
     private func getZenzaiPersonalization(mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode?) -> (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)? {
@@ -1547,9 +1631,10 @@ public final class KanaKanjiConverter {
         // FIXME: enable cache based zenzai
         if zenzaiMode.enabled, let model = self.getModel(modelURL: zenzaiMode.weightURL, deviceConfig: zenzaiMode.deviceConfig, backend: zenzaiMode.backend) {
             let checkpointID: UUID?
-            if !zenzaiMode.backend.isRecurrent {
+            // [Hazkey Community Patch] Linuxは通常のZenzai経路で再帰型モデルを使うため、読み込んだモデルでも判定する
+            if !zenzaiMode.backend.isRecurrent && !model.isRecurrent {
                 checkpointID = nil
-            } else if useCorrectionHistory, let store = try? self.correctionHistory(for: zenzaiMode) {
+            } else if useCorrectionHistory, let store = try? self.correctionHistory(for: zenzaiMode, isRecurrent: model.isRecurrent) {
                 let context = NagamochiCorrectionHistory.Context(zenzaiMode.versionDependentMode)
                 let terms = self.matchingNagamochiTerms(store, input: inputData)
                 checkpointID = model.selectCorrectionCheckpoint(store.select(matching: terms, context: context), store: store)

@@ -280,7 +280,10 @@ public struct ConvertRequestOptions: Sendable {
         ///    - personalizationMode: values for personalization.
         ///    - versionDependentMode: specify zenz model version and its configuration.
         ///    - deviceConfig: GGMLバックエンドデバイスの構成 (GPUへオフロードする層数とデバイス選択)
-        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), deviceConfig: DeviceConfig = DeviceConfig()) -> Self {
+        ///    - correctionHistoryDirectory: 訂正履歴の保存先 (再帰型モデルのときだけ使う。nilなら訂正履歴を使わない)
+        ///
+        /// - Note: [Hazkey Community Patch] Linuxは再帰型モデルもこの経路で読むため、訂正履歴の保存先を受け取る
+        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), deviceConfig: DeviceConfig = DeviceConfig(), correctionHistoryDirectory: URL? = nil) -> Self {
             ZenzaiMode(
                 enabled: true,
                 weightURL: weight,
@@ -288,7 +291,8 @@ public struct ConvertRequestOptions: Sendable {
                 requestRichCandidates: requestRichCandidates,
                 personalizationMode: personalizationMode,
                 versionDependentMode: versionDependentMode,
-                deviceConfig: deviceConfig
+                deviceConfig: deviceConfig,
+                correctionHistoryDirectory: correctionHistoryDirectory
             )
         }
         /// Opt in to Nagamochi on Apple silicon macOS. The app supplies a trusted,

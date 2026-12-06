@@ -1,4 +1,5 @@
-#if os(macOS)
+// [Hazkey Community Patch] LinuxでもSHA-256と書き込みロックを使えるため実行する
+#if os(macOS) || os(Linux)
 import Foundation
 import XCTest
 @testable import KanaKanjiConverterModule

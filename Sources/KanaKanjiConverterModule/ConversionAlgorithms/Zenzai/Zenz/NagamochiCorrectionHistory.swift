@@ -3,6 +3,9 @@ import SwiftUtils
 #if os(macOS)
 import CryptoKit
 import Darwin
+// [Hazkey Community Patch] Linuxでも書き込みロック (flock) を使う
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 struct NagamochiCorrectionTerm: Codable, Hashable {
@@ -65,6 +68,12 @@ final class NagamochiCorrectionHistory {
     }
 
     static let maxStateSize = 16 * 1024 * 1024
+    /// Linuxのllama.cpp直接経路で保存する状態形式の識別子
+    ///
+    /// llama.cppの再帰型の状態形式が互換性を失う変更を受けたときは版を上げる (v2)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    static let llamaStateBackendID = "hazkey-llama-state-v1"
     private static let capacity = 256
     private static let maxIndexSize = 2 * 1024 * 1024
     private let directory: URL
@@ -73,16 +82,69 @@ final class NagamochiCorrectionHistory {
     private var indexModificationDate: Date?
     private(set) var terms: Set<NagamochiCorrectionTerm> = []
 
-    init(root: URL, model: URL, library: URL) throws {
-        guard root.isFileURL, model.isFileURL, library.isFileURL else {
+    /// 保存先のディレクトリを直接指定して開く
+    ///
+    /// - Parameter directory: モデルとバックエンドごとの訂正履歴のディレクトリ
+    ///
+    /// - Note: [Hazkey Community Patch] 学習データの削除で、全ての保存先を開くために追加
+    init(directory: URL) {
+        self.directory = directory
+        self.refresh()
+    }
+
+    convenience init(root: URL, model: URL, library: URL) throws {
+        guard library.isFileURL else {
             throw CocoaError(.fileReadUnsupportedScheme)
         }
+        // [Hazkey Community Patch] バックエンドの識別子を受け取る初期化へ委ねる
+        try self.init(root: root, model: model, backendID: Self.fingerprint(file: library))
+    }
+
+    /// モデルの指紋とバックエンドの識別子で保存先を決めて開く
+    ///
+    /// - Parameters:
+    ///   - root: 訂正履歴の保存先の親ディレクトリ
+    ///   - model: モデルの重みファイル
+    ///   - backendID: 状態形式を区別するバックエンドの識別子 (パスの1要素として使う)
+    /// - Throws: URLがファイルでないとき、識別子が不正なとき、モデルを読めないとき
+    ///
+    /// - Note: [Hazkey Community Patch] Linuxのllama.cpp直接経路はライブラリの指紋の代わりに固定の識別子を使う
+    convenience init(root: URL, model: URL, backendID: String) throws {
+        guard root.isFileURL, model.isFileURL else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        guard !backendID.isEmpty, backendID != ".", backendID != "..",
+              backendID.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" || $0 == "." })
+        else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
         let modelID = try Self.fingerprint(file: model)
-        let backendID = try Self.fingerprint(file: library)
-        self.directory = root.appendingPathComponent("nagamochi-corrections-v1", isDirectory: true)
+        self.init(directory: root.appendingPathComponent(Self.rootDirectoryName, isDirectory: true)
             .appendingPathComponent(modelID, isDirectory: true)
-            .appendingPathComponent(backendID, isDirectory: true)
-        self.refresh()
+            .appendingPathComponent(backendID, isDirectory: true))
+    }
+
+    /// 訂正履歴の最上位ディレクトリの名前
+    ///
+    /// - Note: [Hazkey Community Patch]
+    static let rootDirectoryName = "nagamochi-corrections-v1"
+
+    /// 保存先に存在する全ての訂正履歴のディレクトリを列挙する
+    ///
+    /// - Parameter root: 訂正履歴の保存先の親ディレクトリ
+    /// - Returns: 索引ファイルを持つモデル・バックエンドごとのディレクトリ
+    ///
+    /// - Note: [Hazkey Community Patch] 学習データの削除で使う
+    static func storedDirectories(root: URL) -> [URL] {
+        let manager = FileManager.default
+        let top = root.appendingPathComponent(Self.rootDirectoryName, isDirectory: true)
+        guard let models = try? manager.contentsOfDirectory(at: top, includingPropertiesForKeys: nil) else { return [] }
+        return models.flatMap { model -> [URL] in
+            guard let backends = try? manager.contentsOfDirectory(at: model, includingPropertiesForKeys: nil) else { return [] }
+            return backends.filter {
+                manager.fileExists(atPath: $0.appendingPathComponent("index-v1.plist").path)
+            }
+        }.sorted { $0.path < $1.path }
     }
 
     func refresh() {
@@ -137,6 +199,27 @@ final class NagamochiCorrectionHistory {
                 try? FileManager.default.removeItem(at: payload)
                 throw error
             }
+        }
+    }
+
+    /// 条件に合う語を含む記録を消す
+    ///
+    /// 記録した訂正と別名のどれかが条件に合えば、その記録を消す
+    ///
+    /// - Parameter shouldForget: 消す語の条件
+    /// - Returns: 消した記録の件数 (0件のときは索引を書き換えない)
+    /// - Throws: 書き込みロックや索引の書き込みに失敗したとき
+    ///
+    /// - Note: [Hazkey Community Patch] 学習データの削除と連動させるために追加
+    func forget(where shouldForget: (NagamochiCorrectionTerm) -> Bool) throws -> Int {
+        try self.withWriteLock {
+            self.loadIndex()
+            let kept = self.entries.filter { !$0.terms.contains(where: shouldForget) }
+            let removed = self.entries.count - kept.count
+            if removed > 0 {
+                try self.writeIndex(kept)
+            }
+            return removed
         }
     }
 
@@ -195,6 +278,16 @@ final class NagamochiCorrectionHistory {
         defer { close(descriptor) }
         guard flock(descriptor, LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
         return try body()
+        #elseif canImport(Glibc)
+        // [Hazkey Community Patch] LinuxでもmacOSと同じ排他ロックで書き込む
+        try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let url = self.directory.appendingPathComponent("write.lock")
+        let descriptor = url.path.withCString { open($0, O_CREAT | O_RDWR | O_CLOEXEC, 0o600) }
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        return try body()
         #else
         throw CocoaError(.featureUnsupported)
         #endif
@@ -208,7 +301,8 @@ final class NagamochiCorrectionHistory {
         #if os(macOS)
         return Data(SHA256.hash(data: data))
         #else
-        throw CocoaError(.featureUnsupported)
+        // [Hazkey Community Patch] CryptoKitが無い環境は純SwiftのSHA-256を使う
+        return HazkeySHA256.hash(data)
         #endif
     }
 }
