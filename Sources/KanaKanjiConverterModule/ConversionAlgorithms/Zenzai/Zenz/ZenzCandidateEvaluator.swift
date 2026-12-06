@@ -501,10 +501,17 @@ struct ZenzCandidateEvaluator {
             // token i の判定に必要なのは token i - 1 のlogitsまでなので、
             // 最終候補token自体はdecodeしない。
             let evaluationTokens = Array(tokens.dropLast())
+            // [Hazkey Community Patch] 再帰型モデルは打鍵の間で変わらない接頭辞の状態を使い回す
+            let stablePrefixCount = context.stablePrefixTokenCount(
+                prompt: prompt,
+                promptTokens: promptTokens,
+                memoizationCache: memoizationCache
+            )
             guard let logits = context.evaluationLogits(
                 tokens: evaluationTokens,
                 startOffset: startOffset,
-                isRichEvaluation: requestRichCandidates
+                isRichEvaluation: requestRichCandidates,
+                stablePrefixCount: stablePrefixCount
             ) else {
                 debug("logits unavailable")
                 return .error

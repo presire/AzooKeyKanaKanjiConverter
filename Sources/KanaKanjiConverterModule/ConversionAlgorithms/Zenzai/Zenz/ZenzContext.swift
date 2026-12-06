@@ -1014,6 +1014,20 @@ final class ZenzContext {
     ///
     /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
     private var history: (id: UUID, position: Int)?
+    /// 評価用プロンプトの固定接頭辞の状態を置くシーケンス (再帰型モデルのみ)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの固定接頭辞のチェックポイント
+    private let stablePrefixSeqId: llama_seq_id = 4
+    /// 固定接頭辞のシーケンスへ読ませたトークン列と、その時に使っていた訂正履歴のID
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの固定接頭辞のチェックポイント
+    private var stablePrefix: (tokens: [llama_token], historyID: UUID?)?
+    /// 固定接頭辞のチェックポイントを使う最小のトークン数
+    ///
+    /// 短い接頭辞は作り直しの費用が削減分を上回るため使わない
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの固定接頭辞のチェックポイント
+    static let minimumStablePrefixTokens = 16
 
     /// 共有モデルと構築済みコンテキストからZenzContextを作る
     ///
@@ -1119,7 +1133,7 @@ final class ZenzContext {
     ///
     /// GPU層数が0より大きいときだけKQVのオフロードを有効にする
     ///
-    /// 再帰型モデルはフラッシュアテンションを使わず、4本のシーケンスを確保する
+    /// 再帰型モデルはフラッシュアテンションを使わず、5本のシーケンスを確保する
     ///
     /// - Parameters:
     ///   - deviceConfig: このコンテキストのデバイス構成
@@ -1140,9 +1154,9 @@ final class ZenzContext {
         #if Zenzai
         ctx_params.offload_kqv = deviceConfig.gpuLayers > 0
         #endif
-        // [Hazkey Community Patch] 再帰型モデルの設定 (上流のNagamochiバックエンドと同じ。n_ubatchは64のまま)
+        // [Hazkey Community Patch] 再帰型モデルの設定 (上流のNagamochiバックエンドの4本に固定接頭辞用の1本を加える。n_ubatchは64のまま)
         if recurrent {
-            ctx_params.n_seq_max = 4
+            ctx_params.n_seq_max = 5
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED
         }
         // 推論時間は呼び出し側で計測する。llama.cpp内部の統計更新は不要。
@@ -1286,8 +1300,9 @@ final class ZenzContext {
         )
         self.prevInputBySeq = [:]
         self.richLogitsRows.release()
-        // [Hazkey Community Patch] 作り直したコンテキストには訂正履歴の状態が無い
+        // [Hazkey Community Patch] 作り直したコンテキストには訂正履歴と固定接頭辞の状態が無い
         self.history = nil
+        self.stablePrefix = nil
     }
 
     /// 再帰型モデルの状態を続きから読ませられる接頭辞の長さを決める
@@ -1319,6 +1334,8 @@ final class ZenzContext {
     ///
     /// 評価用シーケンスは、訂正履歴を選んでいればその状態を複写してから続きの位置で読ませる
     ///
+    /// 評価用シーケンスで固定接頭辞の長さが渡されたときは、固定接頭辞のシーケンスの状態を複写して残りだけを読ませる
+    ///
     /// リッチ評価のロジット行の使い回しとシーケンス間の複写は行わない
     ///
     /// 読ませるのに失敗したときはシーケンスを全て消し、直前の入力の記録も捨てる (途中まで進んだ状態を再利用しないため)
@@ -1328,6 +1345,7 @@ final class ZenzContext {
     ///   - logitsStart: ロジットを計算する開始位置
     ///   - seqId: 使うシーケンス
     ///   - isRichEvaluation: リッチ評価かどうか (推論回数の内訳に使う)
+    ///   - stablePrefixCount: 打鍵の間で変わらない接頭辞のトークン数 (使わないときはnil)
     /// - Returns: 位置logitsStartの行を先頭とするロジット (失敗時はnil)
     ///
     /// - Note: [Hazkey Community Patch] Nagamochi (RWKV-7) のLinux推論経路
@@ -1335,7 +1353,8 @@ final class ZenzContext {
         tokens: [llama_token],
         logitsStart: Int,
         seqId: llama_seq_id,
-        isRichEvaluation: Bool
+        isRichEvaluation: Bool,
+        stablePrefixCount: Int? = nil
     ) -> UnsafeMutablePointer<Float>? {
         guard logitsStart >= 0, logitsStart < tokens.count else {
             debug("error: logits start \(logitsStart) is out of range for \(tokens.count) tokens")
@@ -1348,18 +1367,38 @@ final class ZenzContext {
             debug("error: the correction history position overflows")
             return nil
         }
-        let prefixCount = Self.recurrentContinuation(
+        var prefixCount = Self.recurrentContinuation(
             previous: self.prevInputBySeq[seqId] ?? [],
             current: tokens,
             logitsStart: logitsStart
         )
+        // [Hazkey Community Patch] 状態を作らずに再利用できたトークン数 (固定接頭辞を作り直したときは0)
+        var reusedCount = prefixCount
         if prefixCount == 0 {
             self.prevInputBySeq[seqId] = nil
             guard llama_memory_seq_rm(memory, seqId, 0, -1) else {
                 debug("error: could not clear the recurrent state of sequence \(seqId)")
                 return nil
             }
-            if historyLength > 0 {
+            // [Hazkey Community Patch] 固定接頭辞の状態を複写し、その続きから読ませる
+            if seqId == self.evalSeqId,
+               let count = stablePrefixCount,
+               count >= Self.minimumStablePrefixTokens,
+               count <= logitsStart,
+               count < tokens.count,
+               let reused = self.prepareStablePrefix(Array(tokens[..<count]), historyLength: historyLength, isRichEvaluation: isRichEvaluation) {
+                llama_memory_seq_cp(memory, self.stablePrefixSeqId, seqId, 0, -1)
+                if llama_memory_seq_pos_max(memory, seqId) == llama_pos(historyLength + count - 1) {
+                    prefixCount = count
+                    reusedCount = reused ? count : 0
+                } else {
+                    debug("error: could not copy the stable prefix to sequence \(seqId)")
+                    self.stablePrefix = nil
+                    _ = self.clearSequence(self.stablePrefixSeqId)
+                    guard llama_memory_seq_rm(memory, seqId, 0, -1) else { return nil }
+                }
+            }
+            if prefixCount == 0, historyLength > 0 {
                 llama_memory_seq_cp(memory, self.historySeqId, seqId, 0, -1)
                 guard llama_memory_seq_pos_max(memory, seqId) == llama_pos(historyLength - 1) else {
                     debug("error: could not copy the correction history to sequence \(seqId)")
@@ -1381,7 +1420,7 @@ final class ZenzContext {
         ZenzInferencePerf.shared.count {
             $0.inferenceCount += 1
             $0.fedTokenCount += tokens.count - prefixCount
-            $0.reusedTokenCount += prefixCount
+            $0.reusedTokenCount += reusedCount
             if isRichEvaluation {
                 $0.richInferenceCount += 1
                 $0.richFedTokenCount += tokens.count - prefixCount
@@ -1389,6 +1428,51 @@ final class ZenzContext {
         }
         self.prevInputBySeq[seqId] = tokens
         return llama_get_logits(self.context)
+    }
+
+    /// 固定接頭辞のシーケンスに指定のトークン列の状態を用意する
+    ///
+    /// 同じトークン列と訂正履歴で作った状態があればそのまま使い、無ければ訂正履歴の続きから読ませて作り直す
+    ///
+    /// - Parameters:
+    ///   - prefix: 固定接頭辞のトークン列
+    ///   - historyLength: 訂正履歴の長さ (使わないときは0)
+    ///   - isRichEvaluation: リッチ評価かどうか (推論回数の内訳に使う)
+    /// - Returns: 既存の状態を使ったときはtrue、作り直したときはfalse、失敗時はnil
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの固定接頭辞のチェックポイント
+    private func prepareStablePrefix(_ prefix: [llama_token], historyLength: Int, isRichEvaluation: Bool) -> Bool? {
+        let historyID = historyLength > 0 ? self.history?.id : nil
+        if let stablePrefix, stablePrefix.historyID == historyID, stablePrefix.tokens == prefix {
+            return true
+        }
+        let memory = llama_get_memory(self.context)
+        self.stablePrefix = nil
+        guard self.clearSequence(self.stablePrefixSeqId) else { return nil }
+        if historyLength > 0 {
+            llama_memory_seq_cp(memory, self.historySeqId, self.stablePrefixSeqId, 0, -1)
+            guard self.sequencePosition(self.stablePrefixSeqId) == historyLength - 1 else {
+                debug("error: could not copy the correction history to the stable prefix sequence")
+                _ = self.clearSequence(self.stablePrefixSeqId)
+                return nil
+            }
+        }
+        guard self.decodeSequence(prefix, position: historyLength, seqId: self.stablePrefixSeqId),
+              self.sequencePosition(self.stablePrefixSeqId) == historyLength + prefix.count - 1 else {
+            debug("error: could not decode the stable prefix")
+            _ = self.clearSequence(self.stablePrefixSeqId)
+            return nil
+        }
+        ZenzInferencePerf.shared.count {
+            $0.inferenceCount += 1
+            $0.fedTokenCount += prefix.count
+            if isRichEvaluation {
+                $0.richInferenceCount += 1
+                $0.richFedTokenCount += prefix.count
+            }
+        }
+        self.stablePrefix = (prefix, historyID)
+        return false
     }
 
     /// 訂正を読ませた再帰型モデルの状態を作る
@@ -1446,6 +1530,9 @@ final class ZenzContext {
         if entry?.id == self.history?.id { return self.history?.id }
         self.history = nil
         self.prevInputBySeq[self.evalSeqId] = nil
+        // [Hazkey Community Patch] 古い訂正履歴から作った固定接頭辞の状態を捨てる
+        self.stablePrefix = nil
+        _ = self.clearSequence(self.stablePrefixSeqId)
         guard self.clearSequence(self.evalSeqId) else {
             // 消せないシーケンスが残ると状態がずれるため、全シーケンスを消す
             self.clearAllSequences()
@@ -1482,11 +1569,12 @@ final class ZenzContext {
     /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
     private func clearAllSequences() {
         let memory = llama_get_memory(self.context)
-        for seqId in [self.evalSeqId, self.inputPredictionSeqId, self.historySeqId, self.correctionStagingSeqId] {
+        for seqId in [self.evalSeqId, self.inputPredictionSeqId, self.historySeqId, self.correctionStagingSeqId, self.stablePrefixSeqId] {
             _ = llama_memory_seq_rm(memory, seqId, 0, -1)
         }
         self.prevInputBySeq = [:]
         self.history = nil
+        self.stablePrefix = nil
     }
 
     /// シーケンスの最後の位置を返す
@@ -1599,7 +1687,13 @@ final class ZenzContext {
         return String(cString: value) != "0"
     }
 
-    private func getLogits(tokens: [llama_token], logits_start_index: Int = 0, seqId: llama_seq_id = 0, isRichEvaluation: Bool = false) -> UnsafeMutablePointer<Float>? {
+    private func getLogits(
+        tokens: [llama_token],
+        logits_start_index: Int = 0,
+        seqId: llama_seq_id = 0,
+        isRichEvaluation: Bool = false,
+        stablePrefixCount: Int? = nil
+    ) -> UnsafeMutablePointer<Float>? {
         let perfStart = ZenzInferencePerf.shared.enabled ? DispatchTime.now().uptimeNanoseconds : 0
         defer {
             if perfStart != 0 {
@@ -1624,7 +1718,8 @@ final class ZenzContext {
                 tokens: tokens,
                 logitsStart: logits_start_index,
                 seqId: seqId,
-                isRichEvaluation: isRichEvaluation
+                isRichEvaluation: isRichEvaluation,
+                stablePrefixCount: stablePrefixCount
             )
         }
         // [Hazkey Community Patch] A7: リッチ評価のロジット行は、評価用シーケンスの直前の推論がリッチ評価だったときだけ使い回す。
@@ -1780,8 +1875,55 @@ final class ZenzContext {
         self.tokenize(text: text, add_bos: addBOS, add_eos: addEOS)
     }
 
-    func evaluationLogits(tokens: [llama_token], startOffset: Int, isRichEvaluation: Bool = false) -> UnsafeMutablePointer<Float>? {
-        self.getLogits(tokens: tokens, logits_start_index: startOffset, seqId: evalSeqId, isRichEvaluation: isRichEvaluation)
+    /// 候補評価用のシーケンスでロジットを計算する
+    ///
+    /// - Parameters:
+    ///   - tokens: 読ませるトークン列
+    ///   - startOffset: ロジットを計算する開始位置
+    ///   - isRichEvaluation: リッチ評価かどうか
+    ///   - stablePrefixCount: 打鍵の間で変わらない接頭辞のトークン数 (再帰型モデルのみ使う)
+    /// - Returns: 位置startOffsetの行を先頭とするロジット (失敗時はnil)
+    func evaluationLogits(
+        tokens: [llama_token],
+        startOffset: Int,
+        isRichEvaluation: Bool = false,
+        stablePrefixCount: Int? = nil
+    ) -> UnsafeMutablePointer<Float>? {
+        self.getLogits(
+            tokens: tokens,
+            logits_start_index: startOffset,
+            seqId: evalSeqId,
+            isRichEvaluation: isRichEvaluation,
+            stablePrefixCount: stablePrefixCount
+        )
+    }
+
+    /// 評価用プロンプトのうち打鍵の間で変わらない接頭辞のトークン数を返す
+    ///
+    /// 接頭辞だけを符号化したトークン列がプロンプト全体のトークン列の先頭と一致するときだけ返す
+    ///
+    /// - Parameters:
+    ///   - prompt: 評価用プロンプト
+    ///   - promptTokens: プロンプト全体のトークン列
+    ///   - memoizationCache: 符号化結果のキャッシュ
+    /// - Returns: 接頭辞のトークン数 (再帰型モデル以外・短すぎる・一致しないときはnil)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの固定接頭辞のチェックポイント
+    func stablePrefixTokenCount(
+        prompt: String,
+        promptTokens: [llama_token],
+        memoizationCache: ZenzaiMemoizationCache
+    ) -> Int? {
+        guard self.isRecurrent, let prefix = ZenzPromptBuilder.recurrentStablePrefix(of: prompt) else {
+            return nil
+        }
+        let prefixTokens = self.encodeEvaluationPrompt(prefix, memoizationCache: memoizationCache)
+        guard prefixTokens.count >= Self.minimumStablePrefixTokens,
+              prefixTokens.count < promptTokens.count,
+              promptTokens.starts(with: prefixTokens) else {
+            return nil
+        }
+        return prefixTokens.count
     }
 
     func inputPredictionLogits(tokens: [llama_token], startOffset: Int) -> UnsafeMutablePointer<Float>? {

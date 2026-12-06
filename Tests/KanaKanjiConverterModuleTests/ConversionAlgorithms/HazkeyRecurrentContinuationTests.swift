@@ -4,7 +4,7 @@
 @testable import KanaKanjiConverterModule
 import XCTest
 
-/// `ZenzContext.recurrentContinuation(previous:current:logitsStart:)` の回帰テストをまとめる
+/// `ZenzContext.recurrentContinuation(previous:current:logitsStart:)` と固定接頭辞の境界の回帰テストをまとめる
 final class HazkeyRecurrentContinuationTests: XCTestCase {
     /// 前回の入力が今回の真の先頭部分で、ロジットの開始位置以前に収まれば、前回の長さから続ける
     func testContinuesFromPreviousWhenItIsATruePrefix() {
@@ -23,5 +23,15 @@ final class HazkeyRecurrentContinuationTests: XCTestCase {
     /// 前回の入力がロジットの開始位置を越えるなら、必要な位置のロジットを得られないため最初から推論する
     func testRestartsWhenPreviousPassesTheLogitsStart() {
         XCTAssertEqual(ZenzContext.recurrentContinuation(previous: [1, 2, 3], current: [1, 2, 3, 4, 5], logitsStart: 2), 0)
+    }
+
+    /// 固定接頭辞は条件・文脈と入力タグU+EE00までで、読みと出力タグを含まない
+    func testStablePrefixEndsAtTheInputTag() {
+        XCTAssertEqual(
+            ZenzPromptBuilder.recurrentStablePrefix(of: "\u{EE04}電子回路\u{EE02}左\u{EE07}右\u{EE00}カンジ\u{EE01}"),
+            "\u{EE04}電子回路\u{EE02}左\u{EE07}右\u{EE00}"
+        )
+        XCTAssertEqual(ZenzPromptBuilder.recurrentStablePrefix(of: "\u{EE00}カンジ\u{EE01}"), "\u{EE00}")
+        XCTAssertNil(ZenzPromptBuilder.recurrentStablePrefix(of: "カンジ\u{EE01}"))
     }
 }

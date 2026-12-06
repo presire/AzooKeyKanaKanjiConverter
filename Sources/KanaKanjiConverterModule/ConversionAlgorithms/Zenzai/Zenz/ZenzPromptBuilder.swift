@@ -166,6 +166,21 @@ enum ZenzPromptBuilder {
         }
     }
 
+    /// 評価用プロンプトのうち打鍵の間で変わらない接頭辞を返す
+    ///
+    /// 条件・左文脈・右文脈と入力タグU+EE00までを接頭辞とする
+    ///
+    /// - Parameter prompt: 評価用プロンプト
+    /// - Returns: 入力タグまでの文字列 (入力タグが無いときはnil)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochiの固定接頭辞のチェックポイント
+    static func recurrentStablePrefix(of prompt: String) -> String? {
+        guard let range = prompt.range(of: inputTag) else {
+            return nil
+        }
+        return String(prompt[..<range.upperBound])
+    }
+
     static func shouldInsertAlignmentSeparator(input: String, cursorPosition: Int?) -> Bool {
         guard let cursorPosition else {
             return false
