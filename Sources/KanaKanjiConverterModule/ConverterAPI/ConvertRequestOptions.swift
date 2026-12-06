@@ -8,6 +8,16 @@
 
 public import Foundation
 
+package enum ZenzaiBackend: Sendable, Equatable {
+    case zenz
+    case nagamochi(library: URL)
+
+    var isRecurrent: Bool {
+        if case .nagamochi = self { return true }
+        return false
+    }
+}
+
 public struct ConvertRequestOptions: Sendable {
     public enum PredictionMode: Sendable, Equatable {
         case autoMix
@@ -281,6 +291,33 @@ public struct ConvertRequestOptions: Sendable {
                 deviceConfig: deviceConfig
             )
         }
+        /// Opt in to Nagamochi on Apple silicon macOS. The app supplies a trusted,
+        /// bundled libazk-nagamochi.dylib and an RWKV-7 GGUF weight file.
+        ///
+        /// Pass a directory in the app's data container to opt in to persistent
+        /// correction checkpoints. Pass nil to convert without correction history.
+        public static func nagamochi(
+            weight: URL,
+            backendLibrary: URL,
+            inferenceLimit: Int = 10,
+            requestRichCandidates: Bool = false,
+            context: ZenzaiV3DependentMode = .init(),
+            correctionHistoryDirectory: URL? = nil
+        ) -> Self {
+            ZenzaiMode(
+                enabled: true,
+                weightURL: weight,
+                inferenceLimit: inferenceLimit,
+                requestRichCandidates: requestRichCandidates,
+                versionDependentMode: .v3(context),
+                // [Hazkey Community Patch]
+                // fork の ZenzaiMode は deviceConfig に既定値を持たないため、既定の構成 (自動選択) を明示する。
+                deviceConfig: DeviceConfig(),
+                backend: .nagamochi(library: backendLibrary),
+                correctionHistoryDirectory: correctionHistoryDirectory
+            )
+        }
+
         var enabled: Bool
         var weightURL: URL
         var inferenceLimit: Int
@@ -289,6 +326,8 @@ public struct ConvertRequestOptions: Sendable {
         var versionDependentMode: ZenzaiVersionDependentMode
         /// GGMLバックエンドデバイスの構成
         var deviceConfig: DeviceConfig
+        var backend: ZenzaiBackend = .zenz
+        var correctionHistoryDirectory: URL?
 
         // [Hazkey Community Patch]
         /// Zenzaiの評価で、ユーザ辞書の語と同じく保護する学習語 (読みはカタカナ、表記はラティスの語と同じもの)

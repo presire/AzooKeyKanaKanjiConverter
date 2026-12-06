@@ -89,6 +89,23 @@ extension Kana2Kanji {
             )
         }
 
+        // Keep the dictionary lattice and any committed prefix. The new
+        // recurrent state must evaluate the candidate again.
+        func forDifferentHistory() -> ZenzaiCache {
+            ZenzaiCache(
+                self.inputData,
+                constraint: self.prefixConstraint,
+                satisfyingCandidate: self.satisfyingCandidate,
+                evaluatedSatisfyingCandidate: nil,
+                prefixCandidate: self.prefixCandidate,
+                cachedLattice: self.cachedLattice,
+                cachedLatticeInputData: self.cachedLatticeInputData,
+                // [Hazkey Community Patch]
+                // 学習語の保護は履歴と無関係なため、そのまま引き継ぐ。
+                wordProtection: self.wordProtection
+            )
+        }
+
         /// 明示的に受け入れた先頭候補だけを残し他のキャッシュ内容を破棄したコピーを返す
         ///
         /// 補助辞書の切替などで辞書由来の変換結果が無効になる場合に使い制約と確定候補とラティスは捨てる

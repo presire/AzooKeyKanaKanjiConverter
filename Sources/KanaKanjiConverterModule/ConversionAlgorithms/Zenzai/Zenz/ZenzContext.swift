@@ -364,12 +364,14 @@ public func createDeviceConfig(
 }
 
 enum ZenzError: LocalizedError {
+    case couldNotLoadBackend(path: String)
     case couldNotLoadModel(path: String)
     case couldNotLoadContext
     case couldNotLoadVocab
 
     var errorDescription: String? {
         switch self {
+        case .couldNotLoadBackend(let path): return "could not load Nagamochi backend at \(path)"
         case .couldNotLoadContext: return "failed to load context"
         case .couldNotLoadModel(path: let path): return "could not load model weight at \(path)"
         case .couldNotLoadVocab: return "failed to load vocab"
@@ -800,6 +802,7 @@ final class SharedZenzModel {
         self.model = model
         self.vocab = vocab
         self.architecture = Self.architecture(of: model)
+        self.isRecurrent = llama_model_is_recurrent(model)
     }
 
     deinit {
@@ -817,6 +820,13 @@ final class SharedZenzModel {
     ///
     /// - Note: [Hazkey Community Patch]
     let architecture: String
+
+    /// 再帰型モデル (RWKV-7などのNagamochi) かどうか
+    ///
+    /// 再帰型モデルはKVキャッシュの部分削除と複写ができないため、ZenzContextがこの値で推論経路とコンテキストの設定を切り替える
+    ///
+    /// - Note: [Hazkey Community Patch] 上流はバックエンドの指定で判定するが、Linuxでは読み込んだモデルで判定する
+    let isRecurrent: Bool
 
     /// モデルのメタデータからgeneral.architectureを読む
     ///
@@ -1095,9 +1105,13 @@ final class ZenzContext {
     ///
     /// GPU層数が0より大きいときだけKQVのオフロードを有効にする
     ///
-    /// - Parameter deviceConfig: このコンテキストのデバイス構成
+    /// 再帰型モデルはフラッシュアテンションを使わず、4本のシーケンスを確保する
+    ///
+    /// - Parameters:
+    ///   - deviceConfig: このコンテキストのデバイス構成
+    ///   - recurrent: 再帰型モデル (Nagamochi) のコンテキストかどうか
     /// - Returns: コンテキスト設定
-    private static func ctx_params(deviceConfig: ZenzaiDeviceConfig) -> llama_context_params {
+    private static func ctx_params(deviceConfig: ZenzaiDeviceConfig, recurrent: Bool = false) -> llama_context_params {
         let n_threads = self.inferenceThreadCount
         debug("Using \(n_threads) threads")
         var ctx_params = llama_context_default_params()
@@ -1112,6 +1126,11 @@ final class ZenzContext {
         #if Zenzai
         ctx_params.offload_kqv = deviceConfig.gpuLayers > 0
         #endif
+        // [Hazkey Community Patch] 再帰型モデルの設定 (上流のNagamochiバックエンドと同じ。n_ubatchは64のまま)
+        if recurrent {
+            ctx_params.n_seq_max = 4
+            ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED
+        }
         // 推論時間は呼び出し側で計測する。llama.cpp内部の統計更新は不要。
         ctx_params.no_perf = true
         return ctx_params
@@ -1201,7 +1220,7 @@ final class ZenzContext {
             path: path,
             deviceConfig: deviceConfig
         )
-        var params = ctx_params(deviceConfig: deviceConfig)
+        var params = ctx_params(deviceConfig: deviceConfig, recurrent: sharedModel.isRecurrent)
         #if ZenzaiCPU
         // CPU 専用: KV / KQV 等の GPU オフロードを完全に無効化
         params.offload_kqv = false
@@ -1235,7 +1254,7 @@ final class ZenzContext {
     func resetContext() throws {
         Self.detachCPUThreadPool(self.cpuThreadPool, from: self.context)
         llama_free(self.context)
-        var params = Self.ctx_params(deviceConfig: self.currentDeviceConfig)
+        var params = Self.ctx_params(deviceConfig: self.currentDeviceConfig, recurrent: self.sharedModel.isRecurrent)
         #if ZenzaiCPU
         params.offload_kqv = false
         #endif
@@ -1253,6 +1272,124 @@ final class ZenzContext {
         )
         self.prevInputBySeq = [:]
         self.richLogitsRows.release()
+    }
+
+    /// 再帰型モデルの状態を続きから読ませられる接頭辞の長さを決める
+    ///
+    /// 再帰型モデル (RWKV-7) の状態はKVキャッシュと違って途中の位置まで巻き戻せないため、直前の入力が今回の入力の真の接頭辞で、かつロジットを計算する開始位置より前で終わるときだけ続きから読ませる
+    ///
+    /// それ以外は0を返し、呼び出し側はシーケンスを全て消してから先頭から読ませる
+    ///
+    /// - Parameters:
+    ///   - previous: このシーケンスへ直前に読ませたトークン列 (状態の内容と一致していること)
+    ///   - current: 今回読ませるトークン列
+    ///   - logitsStart: 今回ロジットを計算する開始位置
+    /// - Returns: 続きから読ませるときは直前の入力の長さ、先頭から読ませ直すときは0
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochi (RWKV-7) のLinux推論経路
+    static func recurrentContinuation(previous: [llama_token], current: [llama_token], logitsStart: Int) -> Int {
+        guard !previous.isEmpty,
+              previous.count <= logitsStart,
+              previous.count < current.count,
+              current.starts(with: previous) else {
+            return 0
+        }
+        return previous.count
+    }
+
+    /// 再帰型モデルでロジットを計算する
+    ///
+    /// 続きから読ませられないときはシーケンスを全て消して先頭から読ませる
+    ///
+    /// リッチ評価のロジット行の使い回しとシーケンス間の複写は行わない
+    ///
+    /// 読ませるのに失敗したときはシーケンスを全て消し、直前の入力の記録も捨てる (途中まで進んだ状態を再利用しないため)
+    ///
+    /// - Parameters:
+    ///   - tokens: 読ませるトークン列
+    ///   - logitsStart: ロジットを計算する開始位置
+    ///   - seqId: 使うシーケンス
+    ///   - isRichEvaluation: リッチ評価かどうか (推論回数の内訳に使う)
+    /// - Returns: 位置logitsStartの行を先頭とするロジット (失敗時はnil)
+    ///
+    /// - Note: [Hazkey Community Patch] Nagamochi (RWKV-7) のLinux推論経路
+    private func getRecurrentLogits(
+        tokens: [llama_token],
+        logitsStart: Int,
+        seqId: llama_seq_id,
+        isRichEvaluation: Bool
+    ) -> UnsafeMutablePointer<Float>? {
+        guard logitsStart >= 0, logitsStart < tokens.count else {
+            debug("error: logits start \(logitsStart) is out of range for \(tokens.count) tokens")
+            return nil
+        }
+        let memory = llama_get_memory(self.context)
+        let prefixCount = Self.recurrentContinuation(
+            previous: self.prevInputBySeq[seqId] ?? [],
+            current: tokens,
+            logitsStart: logitsStart
+        )
+        if prefixCount == 0 {
+            self.prevInputBySeq[seqId] = nil
+            guard llama_memory_seq_rm(memory, seqId, 0, -1) else {
+                debug("error: could not clear the recurrent state of sequence \(seqId)")
+                return nil
+            }
+        }
+        self.batch.n_tokens = 0
+        for i in tokens.indices.dropFirst(prefixCount) {
+            llama_batch_add(&self.batch, tokens[i], Int32(i), [seqId], logits: logitsStart <= i)
+        }
+        guard llama_decode(self.context, self.batch) == 0 else {
+            debug("llama_decode() failed for the recurrent model")
+            _ = llama_memory_seq_rm(memory, seqId, 0, -1)
+            self.prevInputBySeq[seqId] = nil
+            return nil
+        }
+        ZenzInferencePerf.shared.count {
+            $0.inferenceCount += 1
+            $0.fedTokenCount += tokens.count - prefixCount
+            $0.reusedTokenCount += prefixCount
+            if isRichEvaluation {
+                $0.richInferenceCount += 1
+                $0.richFedTokenCount += tokens.count - prefixCount
+            }
+        }
+        self.prevInputBySeq[seqId] = tokens
+        return llama_get_logits(self.context)
+    }
+
+    /// 訂正履歴の状態を作る (Linuxでは未対応)
+    ///
+    /// Linuxの直接llama.cpp経路は訂正履歴の状態の保存と復元を実装していないため、常にnilを返して訂正履歴を使わない
+    ///
+    /// - Parameters:
+    ///   - term: 記録する訂正
+    ///   - previous: 直前の訂正履歴
+    ///   - store: 訂正履歴の保存先
+    /// - Returns: 常にnil
+    ///
+    /// - Note: [Hazkey Community Patch] 上流のNeuralRuntime経路の代わり
+    func makeCorrectionCheckpoint(
+        term _: NagamochiCorrectionTerm,
+        previous _: NagamochiCorrectionHistory.Entry?,
+        store _: NagamochiCorrectionHistory
+    ) -> (state: Data, position: Int)? {
+        nil
+    }
+
+    /// 訂正履歴の状態を選ぶ (Linuxでは未対応)
+    ///
+    /// 訂正履歴を使わないため、常にnilを返して履歴なしの状態のまま推論する
+    ///
+    /// - Parameters:
+    ///   - entry: 選ぶ訂正履歴
+    ///   - store: 訂正履歴の保存先
+    /// - Returns: 常にnil
+    ///
+    /// - Note: [Hazkey Community Patch] 上流のNeuralRuntime経路の代わり
+    func selectCorrectionCheckpoint(_: NagamochiCorrectionHistory.Entry?, store _: NagamochiCorrectionHistory?) -> UUID? {
+        nil
     }
 
     /// リッチ評価で前回計算したロジット行を使い回す計画
@@ -1319,6 +1456,15 @@ final class ZenzContext {
         guard tokens.count <= Int(n_len), tokens.count <= Int(llama_n_ctx(context)) else {
             debug("error: \(tokens.count) tokens exceed the batch or the KV cache size")
             return nil
+        }
+        // [Hazkey Community Patch] 再帰型モデル (Nagamochi) はKVキャッシュの部分削除と複写ができないため別経路で推論する
+        if self.isRecurrent {
+            return self.getRecurrentLogits(
+                tokens: tokens,
+                logitsStart: logits_start_index,
+                seqId: seqId,
+                isRichEvaluation: isRichEvaluation
+            )
         }
         // [Hazkey Community Patch] A7: リッチ評価のロジット行は、評価用シーケンスの直前の推論がリッチ評価だったときだけ使い回す。
         // 評価用シーケンスの推論はKVキャッシュと直前の入力を書き換えるため、使い回しの記録を先に捨てる
@@ -1429,6 +1575,13 @@ final class ZenzContext {
             return text.precomposedStringWithCompatibilityMapping
         }
         return self.preprocessText(text: text)
+    }
+
+    /// 読み込んだモデルが再帰型 (RWKV-7などのNagamochi) かどうか
+    ///
+    /// - Note: [Hazkey Community Patch]
+    var isRecurrent: Bool {
+        self.sharedModel.isRecurrent
     }
 
     /// モデルがjinen (Qwen3) 系かどうか

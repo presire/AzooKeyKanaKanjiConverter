@@ -26,18 +26,31 @@ final class SharedZenzCache: @unchecked Sendable {
     ///
     /// キャッシュにあれば再利用し、なければ新規構築して保持する
     ///
+    /// 再帰型モデル (Nagamochi) は会話ごとの状態を持つため共有しない
+    ///
+    /// 再帰型と分かった時点で既存のエントリを捨ててから返し、zenzのモデルとコンテキストを同時に保持しないようにする
+    ///
     /// - Parameters:
     ///   - resourceURL: モデルファイルの位置
     ///   - deviceConfig: GGMLバックエンドデバイスの構成
+    ///   - backend: 要求されたバックエンドの種別 (省略時はzenz)
     /// - Returns: 要求に対応するZenz
     /// - Throws: モデルやコンテキストの読み込みに失敗した場合
-    func zenz(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig) throws -> Zenz {
+    func zenz(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig, backend: ZenzaiBackend = .zenz) throws -> Zenz {
         try self.lock.withLock {
             let key = Self.cacheKey(resourceURL: resourceURL, deviceConfig: deviceConfig) as NSString
-            if let cached = self.cache.object(forKey: key) {
+            if !backend.isRecurrent, let cached = self.cache.object(forKey: key) {
                 return cached
             }
-            let zenz = try Zenz(resourceURL: resourceURL, deviceConfig: deviceConfig)
+            // [Hazkey Community Patch] 再帰型モデルを共有キャッシュから外す (上流はbackendの指定だけで判定する)
+            if backend.isRecurrent {
+                self.cache.removeAllObjects()
+            }
+            let zenz = try Zenz(resourceURL: resourceURL, deviceConfig: deviceConfig, backend: backend)
+            if zenz.isRecurrent || backend.isRecurrent {
+                self.cache.removeAllObjects()
+                return zenz
+            }
             self.cache.setObject(zenz, forKey: key)
             return zenz
         }
@@ -67,18 +80,31 @@ package final class Zenz {
     ///
     /// - Note: 再利用可否の判定はZenz.canReuseが行う
     package let deviceConfig: ZenzaiDeviceConfig
+    /// 要求されたバックエンドの種別
+    ///
+    /// Linuxでは推論経路をこの値ではなく、読み込んだモデルが再帰型かどうかで決める
+    ///
+    /// - Note: [Hazkey Community Patch]
+    let backend: ZenzaiBackend
     private var zenzContext: ZenzContext?
     private let inferenceLock = NSLock()
 
     /// 要求されたモデルURLとデバイス構成に対応する共有Zenzを返す
     ///
+    /// 再帰型モデル (Nagamochi) は共有キャッシュへ登録しない (SharedZenzCache.zenz参照)
+    ///
     /// - Parameters:
     ///   - resourceURL: モデルファイルの位置
     ///   - deviceConfig: GGMLバックエンドデバイスの構成 (省略時はCPU構成)
+    ///   - backend: 要求されたバックエンドの種別 (省略時はzenz)
     /// - Returns: 要求に対応する共有Zenz
     /// - Throws: モデルやコンテキストの読み込みに失敗した場合
-    package static func shared(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig()) throws -> Zenz {
-        try SharedZenzCache.shared.zenz(resourceURL: resourceURL, deviceConfig: deviceConfig)
+    package static func shared(
+        resourceURL: URL,
+        deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig(),
+        backend: ZenzaiBackend = .zenz
+    ) throws -> Zenz {
+        try SharedZenzCache.shared.zenz(resourceURL: resourceURL, deviceConfig: deviceConfig, backend: backend)
     }
 
     /// キャッシュ済みのZenzを要求に対して再利用してよいか判定する
@@ -90,9 +116,18 @@ package final class Zenz {
     ///   - cachedDeviceConfig: キャッシュ済みモデルのデバイス構成
     ///   - requestedURL: 要求されたモデルのURL
     ///   - requestedDeviceConfig: 要求されたデバイス構成
-    /// - Returns: URLとデバイス構成が両方一致すればtrue
-    package static func canReuse(cachedURL: URL, cachedDeviceConfig: ZenzaiDeviceConfig, requestedURL: URL, requestedDeviceConfig: ZenzaiDeviceConfig) -> Bool {
-        cachedURL == requestedURL && cachedDeviceConfig == requestedDeviceConfig
+    ///   - cachedBackend: キャッシュ済みモデルのバックエンド種別 (省略時はzenz)
+    ///   - requestedBackend: 要求されたバックエンド種別 (省略時はzenz)
+    /// - Returns: URLとデバイス構成とバックエンド種別が全て一致すればtrue
+    package static func canReuse(
+        cachedURL: URL,
+        cachedDeviceConfig: ZenzaiDeviceConfig,
+        requestedURL: URL,
+        requestedDeviceConfig: ZenzaiDeviceConfig,
+        cachedBackend: ZenzaiBackend = .zenz,
+        requestedBackend: ZenzaiBackend = .zenz
+    ) -> Bool {
+        cachedURL == requestedURL && cachedDeviceConfig == requestedDeviceConfig && cachedBackend == requestedBackend
     }
 
     /// 指定されたモデルとデバイス構成でZenzを構築する
@@ -100,10 +135,12 @@ package final class Zenz {
     /// - Parameters:
     ///   - resourceURL: モデルファイルの位置
     ///   - deviceConfig: GGMLバックエンドデバイスの構成 (省略時はCPU構成)
+    ///   - backend: 要求されたバックエンドの種別 (省略時はzenz)
     /// - Throws: モデルやコンテキストの読み込みに失敗した場合
-    init(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig()) throws {
+    init(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig(), backend: ZenzaiBackend = .zenz) throws {
         self.resourceURL = resourceURL
         self.deviceConfig = deviceConfig
+        self.backend = backend
         // macOS 13〜15 の path(percentEncoded:) は相対 URL を baseURL に対して解決しない。
         let absoluteURL = resourceURL.absoluteURL
         do {
@@ -131,6 +168,33 @@ package final class Zenz {
     /// - Note: [Hazkey Community Patch]
     package var isJinenModel: Bool {
         self.zenzContext?.isJinenModel ?? false
+    }
+
+    /// 読み込み中のモデルが再帰型 (RWKV-7などのNagamochi) かどうか
+    ///
+    /// 再帰型モデルは共有キャッシュへ登録しない (SharedZenzCache.zenz参照)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    package var isRecurrent: Bool {
+        self.zenzContext?.isRecurrent ?? false
+    }
+
+    func makeCorrectionCheckpoint(
+        term: NagamochiCorrectionTerm,
+        previous: NagamochiCorrectionHistory.Entry?,
+        store: NagamochiCorrectionHistory
+    ) -> (state: Data, position: Int)? {
+        self.inferenceLock.withLock {
+            self.zenzContext?.makeCorrectionCheckpoint(term: term, previous: previous, store: store)
+        }
+    }
+
+    func selectCorrectionCheckpoint(
+        _ entry: NagamochiCorrectionHistory.Entry?, store: NagamochiCorrectionHistory? = nil
+    ) -> UUID? {
+        self.inferenceLock.withLock {
+            self.zenzContext?.selectCorrectionCheckpoint(entry, store: store)
+        }
     }
 
     package func endSession() {
@@ -204,6 +268,7 @@ package final class Zenz {
             guard let zenzContext else {
                 return ""
             }
+            _ = zenzContext.selectCorrectionCheckpoint(nil, store: nil)
             return ZenzPureGreedyDecoder.decode(
                 context: zenzContext,
                 leftSideContext: pureInput,
@@ -223,6 +288,7 @@ package final class Zenz {
             guard let zenzContext else {
                 return []
             }
+            _ = zenzContext.selectCorrectionCheckpoint(nil, store: nil)
             return ZenzaiTypoCandidateGenerator.generate(
                 context: zenzContext,
                 leftSideContext: leftSideContext,

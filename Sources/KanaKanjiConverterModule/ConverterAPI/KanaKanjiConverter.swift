@@ -54,6 +54,7 @@ public final class KanaKanjiConverter {
         var lattice: Lattice = .init()
         var completedData: Candidate?
         var zenzaiCache: Kana2Kanji.ZenzaiCache?
+        var nagamochiCheckpointID: UUID?
         var zenzaiTypoCache: ZenzaiTypoGenerationCache = .init()
         var ngramCache: NGramCache = .init()
         var predictiveInputCache: PredictiveInputCacheEntry?
@@ -125,6 +126,9 @@ public final class KanaKanjiConverter {
     private var activeSessionID = KanaKanjiConverter.defaultSessionID
     /// Zenzaiのためのzenzモデル
     private var zenz: Zenz?
+    private var nagamochiHistory: (directory: URL, model: URL, library: URL, store: NagamochiCorrectionHistory)?
+    private var nagamochiSearchDictionary: (terms: Set<NagamochiCorrectionTerm>, state: DicdataStoreState)?
+    private var nagamochiMemoizedCheckpointID: UUID?
     /// 完全な入力・文脈・制約をキーにする純粋なメモ化結果。
     /// compositionではなく、このConverterインスタンスの寿命に紐づける。
     var zenzaiMemoizationCache = ZenzaiMemoizationCache()
@@ -212,6 +216,62 @@ public final class KanaKanjiConverter {
     /// compositionを終了せずに再計算可能なキャッシュだけを解放したい場合に利用します。
     public func purgeZenzaiMemoizationCache() {
         self.zenzaiMemoizationCache = .init()
+    }
+
+    /// Releases the converter's native inference context before the host exits.
+    public func releaseZenzaiResources() {
+        self.zenz = nil
+        self.nagamochiMemoizedCheckpointID = nil
+        self.purgeZenzaiMemoizationCache()
+        self.invalidatePredictiveInputCache()
+    }
+
+    /// Records an explicitly corrected candidate. Pass the corrected span if the
+    /// app supports partial commits. The displaced candidate is optional and
+    /// identifies changed words that can also find this checkpoint.
+    @discardableResult
+    public func recordNagamochiCorrection(
+        _ candidate: Candidate, replacing previousCandidate: Candidate? = nil, options: ConvertRequestOptions
+    ) throws -> Bool {
+        guard options.learningType.needUpdateMemory, candidate.isLearningTarget,
+              previousCandidate?.text != candidate.text, options.zenzaiMode.backend.isRecurrent,
+              options.zenzaiMode.correctionHistoryDirectory != nil,
+              let term = NagamochiCorrectionTerm(reading: candidate.data.map(\.ruby).joined(), surface: candidate.text),
+              let model = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig, backend: options.zenzaiMode.backend),
+              let store = try self.correctionHistory(for: options.zenzaiMode) else { return false }
+        let context = NagamochiCorrectionHistory.Context(options.zenzaiMode.versionDependentMode)
+        let previous = store.previous(term: term, context: context)
+        guard let checkpoint = model.makeCorrectionCheckpoint(term: term, previous: previous, store: store) else { return false }
+        let aliases: [NagamochiCorrectionTerm] = previousCandidate.map { previous in
+            let unchanged = Set(previous.data.compactMap { NagamochiCorrectionTerm(reading: $0.ruby, surface: $0.word) })
+            return candidate.data.filter(DicdataStore.needWValueMemory).compactMap {
+                NagamochiCorrectionTerm(reading: $0.ruby, surface: $0.word)
+            }.filter { $0 != term && !unchanged.contains($0) }
+        } ?? []
+        try store.store(term: term, aliases: aliases, context: context, state: checkpoint.state, position: checkpoint.position)
+        return true
+    }
+
+    /// Removes the persisted Nagamochi history for the weights and backend in mode.
+    public func resetNagamochiCorrectionHistory(_ mode: ConvertRequestOptions.ZenzaiMode) throws {
+        guard let store = try self.correctionHistory(for: mode) else { return }
+        try store.clear()
+        _ = self.zenz?.selectCorrectionCheckpoint(nil)
+        self.nagamochiMemoizedCheckpointID = nil
+        self.purgeZenzaiMemoizationCache()
+    }
+
+    private func correctionHistory(for mode: ConvertRequestOptions.ZenzaiMode) throws -> NagamochiCorrectionHistory? {
+        guard case let .nagamochi(library) = mode.backend,
+              let directory = mode.correctionHistoryDirectory else { return nil }
+        if let cached = self.nagamochiHistory,
+           cached.directory == directory, cached.model == mode.weightURL, cached.library == library {
+            cached.store.refresh()
+            return cached.store
+        }
+        let store = try NagamochiCorrectionHistory(root: directory, model: mode.weightURL, library: library)
+        self.nagamochiHistory = (directory, mode.weightURL, library, store)
+        return store
     }
 
     private func getZenzaiPersonalization(mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode?) -> (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)? {
@@ -326,14 +386,15 @@ public final class KanaKanjiConverter {
     ///   - modelURL: Zenzaiモデルの重みファイルパス
     ///   - deviceConfig: GGMLバックエンドデバイス構成 (GPUオフロード層数・デバイス名)
     ///     ConvertRequestOptions.ZenzaiMode.deviceConfigから伝播する
+    ///   - backend: 推論バックエンドの種別 (上流のNagamochi対応で追加)
     /// - Returns: 利用可能なZenzaiモデル (読込に失敗した場合はnil)
-    package func getModel(modelURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig()) -> Zenz? {
-        if let model = self.zenz, Zenz.canReuse(cachedURL: model.resourceURL, cachedDeviceConfig: model.deviceConfig, requestedURL: modelURL, requestedDeviceConfig: deviceConfig) {
+    package func getModel(modelURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig(), backend: ZenzaiBackend = .zenz) -> Zenz? {
+        if let model = self.zenz, Zenz.canReuse(cachedURL: model.resourceURL, cachedDeviceConfig: model.deviceConfig, requestedURL: modelURL, requestedDeviceConfig: deviceConfig, cachedBackend: model.backend, requestedBackend: backend) {
             self.zenzStatus = "load \(modelURL.absoluteString)"
             return model
         } else {
             do {
-                self.zenz = try Zenz.shared(resourceURL: modelURL, deviceConfig: deviceConfig)
+                self.zenz = try Zenz.shared(resourceURL: modelURL, deviceConfig: deviceConfig, backend: backend)
                 self.purgeZenzaiMemoizationCache()
                 self.sessions = self.sessions.mapValues { state in
                     let next = state
@@ -373,6 +434,7 @@ public final class KanaKanjiConverter {
             leftSideContext: leftSideContext,
             inputStyle: inputStyle,
             weightURL: options.zenzaiMode.weightURL,
+            backend: options.zenzaiMode.backend,
             versionDependentConfig: options.zenzaiMode.versionDependentMode
         )
         if let cachedPrediction = self.cachedPredictiveInputText(
@@ -382,7 +444,7 @@ public final class KanaKanjiConverter {
         ) {
             return cachedPrediction
         }
-        guard let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig) else {
+        guard let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig, backend: options.zenzaiMode.backend) else {
             self.invalidatePredictiveInputCache()
             print("zenz-v3 model unavailable")
             return ("", 0)
@@ -431,7 +493,7 @@ public final class KanaKanjiConverter {
                 debug("zenz mode is disabled")
                 return []
             }
-            guard let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig) else {
+            guard let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig, backend: options.zenzaiMode.backend) else {
                 debug("zenz model unavailable")
                 return []
             }
@@ -1432,6 +1494,42 @@ public final class KanaKanjiConverter {
         return ConversionResult(mainResults: result, predictionResults: predictionResults, englishPredictionResults: englishPredictionResults, firstClauseResults: firstClauseResults)
     }
 
+    private func matchingNagamochiTerms(
+        _ store: NagamochiCorrectionHistory, input: ComposingText
+    ) -> Set<NagamochiCorrectionTerm> {
+        let composing = input.isAtEndIndex ? input : input.prefixToCursorPosition()
+        let reading = NagamochiCorrectionTerm.normalize(composing.convertTarget)
+        let terms = store.terms
+        // Avoid a second dictionary conversion on ordinary keystrokes.
+        guard terms.contains(where: { reading.contains($0.reading) }) else { return [] }
+        let dictionary = self.converter.dicdataStore
+        let state: DicdataStoreState
+        if let cached = self.nagamochiSearchDictionary, cached.terms == terms {
+            state = cached.state
+        } else {
+            state = dictionary.prepareState()
+            state.updateLearningConfig(.init(learningType: .inputAndOutput))
+            for term in terms.sorted(by: { ($0.reading, $0.surface) < ($1.reading, $1.surface) }) {
+                guard let first = term.reading.first else { continue }
+                let key = String(first)
+                let ids = term.reading.map(dictionary.character2charId)
+                let indices = dictionary.perfectMatchingSearch(query: key, charIDs: ids, state: self.dicdataStoreState)
+                let words = dictionary.getDicdataFromLoudstxt3(identifier: key, indices: indices, state: self.dicdataStoreState)
+                let entry = words.filter { $0.word == term.surface && $0.ruby == term.reading && DicdataStore.needWValueMemory($0) }
+                    .max(by: { $0.value() < $1.value() })
+                    ?? DicdataElement(word: term.surface, ruby: term.reading, cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -8)
+                state.learningMemoryManager.update(data: [entry])
+            }
+            self.nagamochiSearchDictionary = (terms, state)
+        }
+        state.updateKeyboardLanguage(self.dicdataStoreState.keyboardLanguage)
+        let result = self.converter.kana2lattice_all(composing, N_best: 1, needTypoCorrection: false, dicdataStoreState: state)
+        let candidates = result.result.getCandidateData().map(self.converter.processClauseCandidate)
+        guard let best = candidates.max(by: { $0.value < $1.value }) else { return [] }
+        let bestTerms = best.data.compactMap { NagamochiCorrectionTerm(reading: $0.ruby, surface: $0.word) }
+        return Set(bestTerms).intersection(terms)
+    }
+
     /// 入力からラティスを構築する関数。状況に応じて呼ぶ関数を分ける。
     /// - Parameters:
     ///   - inputData: 変換対象のInputData。
@@ -1439,7 +1537,7 @@ public final class KanaKanjiConverter {
     ///   - conversionTarget: ラティス構築とセッション状態の保存に使う変換対象
     /// - Returns:
     ///   結果のラティスノードと、計算済みノードの全体
-    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, conversionTarget: ComposingText) -> (result: LatticeNode, lattice: Lattice)? {
+    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, useCorrectionHistory: Bool, conversionTarget: ComposingText) -> (result: LatticeNode, lattice: Lattice)? {
         // [Hazkey Community Patch]
         // カーソル位置0では変換対象が空になるため全文の入力があっても何もしない
         if conversionTarget.convertTarget.isEmpty {
@@ -1447,11 +1545,26 @@ public final class KanaKanjiConverter {
         }
 
         // FIXME: enable cache based zenzai
-        if zenzaiMode.enabled, let model = self.getModel(modelURL: zenzaiMode.weightURL, deviceConfig: zenzaiMode.deviceConfig) {
+        if zenzaiMode.enabled, let model = self.getModel(modelURL: zenzaiMode.weightURL, deviceConfig: zenzaiMode.deviceConfig, backend: zenzaiMode.backend) {
+            let checkpointID: UUID?
+            if !zenzaiMode.backend.isRecurrent {
+                checkpointID = nil
+            } else if useCorrectionHistory, let store = try? self.correctionHistory(for: zenzaiMode) {
+                let context = NagamochiCorrectionHistory.Context(zenzaiMode.versionDependentMode)
+                let terms = self.matchingNagamochiTerms(store, input: inputData)
+                checkpointID = model.selectCorrectionCheckpoint(store.select(matching: terms, context: context), store: store)
+            } else {
+                checkpointID = model.selectCorrectionCheckpoint(nil)
+            }
+            if checkpointID != self.nagamochiMemoizedCheckpointID {
+                self.purgeZenzaiMemoizationCache()
+                self.nagamochiMemoizedCheckpointID = checkpointID
+            }
+            let session = self.currentSessionState
             let (result, nodes, cache) = self.converter.all_zenzai(
                 inputData,
                 zenz: model,
-                zenzaiCache: self.currentSessionState.zenzaiCache,
+                zenzaiCache: session.nagamochiCheckpointID == checkpointID ? session.zenzaiCache : session.zenzaiCache?.forDifferentHistory(),
                 zenzaiMemoizationCache: self.zenzaiMemoizationCache,
                 inferenceLimit: zenzaiMode.inferenceLimit,
                 requestRichCandidates: zenzaiMode.requestRichCandidates,
@@ -1466,6 +1579,7 @@ public final class KanaKanjiConverter {
                 $0.previousInputData = conversionTarget
                 $0.latticeIsFromZenzai = true
                 $0.zenzaiCache = cache
+                $0.nagamochiCheckpointID = checkpointID
             }
             return (result, nodes)
         }
@@ -1579,6 +1693,7 @@ public final class KanaKanjiConverter {
         }
         if options.shouldResetMemory {
             self.resetMemory()
+            try? self.resetNagamochiCorrectionHistory(options.zenzaiMode)
         }
         self.dicdataStoreState.updateIfRequired(options: options)
         let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
@@ -1586,7 +1701,9 @@ public final class KanaKanjiConverter {
         // Zenzai要求中でカーソル途中のときは後処理とセッション状態をカーソルまでの読みで扱う
         let conversionTarget = Kana2Kanji.hazkeyConversionTarget(for: inputData, zenzaiRequested: options.zenzaiMode.enabled)
 
-        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode, needTypoCorrection: needTypoCorrection, conversionTarget: conversionTarget) else {
+        guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode,
+                                                 needTypoCorrection: needTypoCorrection, useCorrectionHistory: options.learningType.needUsingMemory,
+                                                 conversionTarget: conversionTarget) else {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
         return self.processResult(inputData: conversionTarget, result: result, options: options)
