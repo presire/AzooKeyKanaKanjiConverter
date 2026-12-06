@@ -102,4 +102,29 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
             atPath: root.appendingPathComponent(NagamochiCorrectionHistory.rootDirectoryName).path
         ))
     }
+
+    /// 訂正履歴のキャッシュを捨てると、記録を使った変換の評価済み候補は再利用しない
+    func testDiscardCacheDropsEvaluatedCandidateOfHistoryConversion() throws {
+        let root = try makeRoot()
+        let converter = KanaKanjiConverter(dicdataStore: DicdataStore(dictionaryURL: root))
+        let element = DicdataElement(word: "型学", ruby: "カタガク", cid: CIDData.一般名詞.cid, mid: 100, value: -10)
+        let candidate = Candidate(text: "型学", value: -10, composingCount: .inputCount(4), lastMid: 100, data: [element])
+        var input = ComposingText()
+        input.insertAtCursorPosition("かたがく", inputStyle: .direct)
+        converter.updateCurrentSessionState {
+            $0.nagamochiCheckpointID = UUID()
+            $0.zenzaiCache = Kana2Kanji.ZenzaiCache(
+                input, constraint: Kana2Kanji.PrefixConstraint(Array("型学".utf8)),
+                satisfyingCandidate: candidate, evaluatedSatisfyingCandidate: candidate
+            )
+        }
+
+        converter.discardNagamochiCorrectionHistoryCache()
+
+        var session: KanaKanjiConverter.ConversionSessionState?
+        converter.updateCurrentSessionState { session = $0 }
+        XCTAssertNil(session?.nagamochiCheckpointID)
+        XCTAssertNotNil(session?.zenzaiCache)
+        XCTAssertNil(session?.zenzaiCache?.evaluatedSatisfyingCandidate)
+    }
 }

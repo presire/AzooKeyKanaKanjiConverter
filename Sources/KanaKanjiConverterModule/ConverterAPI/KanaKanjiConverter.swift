@@ -260,8 +260,9 @@ public final class KanaKanjiConverter {
 
     /// Removes the persisted Nagamochi history for the weights and backend in mode.
     public func resetNagamochiCorrectionHistory(_ mode: ConvertRequestOptions.ZenzaiMode) throws {
-        // [Hazkey Community Patch] 読み込み済みのモデルが再帰型なら、Linuxのllama.cpp直接経路の履歴も消す
-        guard let store = try self.correctionHistory(for: mode, isRecurrent: self.zenz?.isRecurrent ?? false) else { return }
+        // [Hazkey Community Patch] 指定したモデルを再帰型として読み込み済みなら、Linuxのllama.cpp直接経路の履歴も消す
+        let isRecurrent = self.zenz.map { $0.resourceURL == mode.weightURL && $0.isRecurrent } ?? false
+        guard let store = try self.correctionHistory(for: mode, isRecurrent: isRecurrent) else { return }
         try store.clear()
         _ = self.zenz?.selectCorrectionCheckpoint(nil)
         self.nagamochiMemoizedCheckpointID = nil
@@ -316,8 +317,13 @@ public final class KanaKanjiConverter {
         self.nagamochiMemoizedCheckpointID = nil
         _ = self.zenz?.selectCorrectionCheckpoint(nil)
         self.purgeZenzaiMemoizationCache()
-        for id in self.sessions.keys {
-            self.sessions[id]?.nagamochiCheckpointID = nil
+        // 消した記録の状態で評価した候補を再利用しないよう、記録を使った変換のキャッシュは履歴が変わったものとして扱う
+        self.sessions = self.sessions.mapValues { state in
+            guard state.nagamochiCheckpointID != nil else { return state }
+            var next = state
+            next.zenzaiCache = state.zenzaiCache?.forDifferentHistory()
+            next.nagamochiCheckpointID = nil
+            return next
         }
     }
 

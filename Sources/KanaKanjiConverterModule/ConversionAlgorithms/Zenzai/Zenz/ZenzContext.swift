@@ -1423,7 +1423,7 @@ final class ZenzContext {
         let record = ZenzPromptBuilder.correctionHistoryRecord(reading: term.reading, surface: term.surface)
         let tokens = self.encode(record, addBOS: start == 0, addEOS: true)
         guard !tokens.isEmpty, tokens.count <= Int(self.n_len),
-              start <= Int(Int32.max) - tokens.count - Int(self.n_len),
+              start < Int(Int32.max) - tokens.count - Int(self.n_len),
               self.decodeSequence(tokens, position: start, seqId: sequence),
               let state = self.snapshotSequence(sequence) else { return nil }
         return (state, start + tokens.count)
