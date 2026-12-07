@@ -844,10 +844,92 @@ final class SharedZenzModel {
     }
 }
 
-/// 同時に強参照するモデルを1個に制限する、プロセス共通のモデルキャッシュ。
+// [Hazkey Community Patch] LinuxのNSCacheは新しい項目を先に破棄するため単一保持キャッシュを使う
+/// 最後に成功したキーと値だけを1組保持するキャッシュ
 ///
-/// `NSCache`にすることでメモリプレッシャー時にはモデルを解放できる。呼び出し側の
-/// `ZenzContext`もモデルを強参照するため、使用中のモデルが解放されることはない。
+/// 排他は呼び出し側のNSLockで行うため、この構造体自体はロックを持たない
+///
+/// - Note: [Hazkey Community Patch]
+struct ZenzSingleEntryCache<Value: AnyObject> {
+    /// 現在保持しているキー (未保持時はnil)
+    private(set) var heldKey: String? = nil
+
+    /// 現在保持している値 (未保持時はnil)
+    private(set) var heldValue: Value? = nil
+
+    /// 指定キーが保持中のキーとUTF-8バイト列で一致するか判定する
+    ///
+    /// - Parameter key: 照合するキー
+    /// - Returns: UTF-8バイト列が一致すればtrue
+    private func matchesKey(_ key: String) -> Bool {
+        // Stringの==はUnicode正規等価で別パスのキーを同一視し得るためUTF-8バイト列で比較する
+        guard let heldKey else {
+            return false
+        }
+        return heldKey.utf8.elementsEqual(key.utf8)
+    }
+
+    /// キーに対応する値で処理を実行し、未保持なら構築と使用の両方が成功したときだけ保持を更新する
+    ///
+    /// 同じキーをすでに保持している場合はその値を使い、処理が失敗しても保持を変えない
+    ///
+    /// 新規構築や使用が失敗した場合は既存の保持を残し、新しい値は登録しない
+    ///
+    /// - Parameters:
+    ///   - key: 取得または登録する項目のキー
+    ///   - load: キーが未保持のときに値を構築する処理
+    ///   - use: 値を使って結果を作る処理
+    /// - Returns: useが返した結果
+    /// - Throws: loadまたはuseが投げたエラー
+    mutating func value<Result>(
+        forKey key: String,
+        load: () throws -> Value,
+        use: (Value) throws -> Result
+    ) rethrows -> Result {
+        if matchesKey(key), let heldValue {
+            return try use(heldValue)
+        }
+        let loaded = try load()
+        let result = try use(loaded)
+        self.heldKey = key
+        self.heldValue = loaded
+        return result
+    }
+
+    /// 指定キーに一致する保持中の値を返す
+    ///
+    /// - Parameter key: 検索するキー
+    /// - Returns: 一致する値 (未保持またはキー不一致時はnil)
+    func value(forKey key: String) -> Value? {
+        guard matchesKey(key) else {
+            return nil
+        }
+        return self.heldValue
+    }
+
+    /// 指定キーと値で保持内容を置き換える
+    ///
+    /// - Parameters:
+    ///   - value: 保持する値
+    ///   - key: 対応するキー
+    mutating func set(_ value: Value, forKey key: String) {
+        self.heldKey = key
+        self.heldValue = value
+    }
+
+    /// 保持しているキーと値を解放する
+    mutating func removeAll() {
+        self.heldKey = nil
+        self.heldValue = nil
+    }
+}
+
+// [Hazkey Community Patch] LinuxのNSCacheは新しい項目を先に破棄するためZenzSingleEntryCacheを使う
+/// 同時に強参照するモデルを1個に制限する、プロセス共通のモデルキャッシュ
+///
+/// 新しいモデルで処理に成功したときだけ保持中のモデルを置き換え、旧モデルへの参照を手放す
+///
+/// 固定の単一保持でありメモリ圧による自動破棄は行わないが、呼び出し側のZenzContextも使用中は強参照する
 ///
 /// キャッシュキーはpathとdeviceConfigの両方から構成する
 ///
@@ -859,9 +941,7 @@ final class SharedZenzModel {
 final class SharedZenzModelCache: @unchecked Sendable {
     static let shared = SharedZenzModelCache()
 
-    private init() {
-        self.cache.countLimit = 1
-    }
+    private init() {}
 
     /// テスト用の注入点
     ///
@@ -870,24 +950,30 @@ final class SharedZenzModelCache: @unchecked Sendable {
     /// @testable importしたテストだけが実モデルやGPUなしでdeviceConfigの伝播や重複防止を検証するために上書きしてよく、使い終わったら必ず既定値へ戻す
     nonisolated(unsafe) static var modelConstructor: (String, ZenzaiDeviceConfig) throws -> SharedZenzModel = SharedZenzModel.init
 
-    /// 要求されたパスとデバイス構成に対応する共有モデルを返す
+    /// 要求されたパスとデバイス構成に対応する共有モデルを使って処理を実行する
     ///
-    /// キャッシュにあれば再利用し、なければmodelConstructorで構築して保持する
+    /// キャッシュにあれば再利用し、なければmodelConstructorで構築してbodyが成功したときだけ保持を更新する
+    ///
+    /// modelConstructorとbodyはロック内で同期実行するため、どちらの共有キャッシュにも再入してはならない
     ///
     /// - Parameters:
     ///   - path: モデルファイルのパス
     ///   - deviceConfig: GGMLバックエンドデバイスの構成
-    /// - Returns: 要求に対応する共有モデル
-    /// - Throws: モデルの読み込みに失敗した場合
-    func model(path: String, deviceConfig: ZenzaiDeviceConfig) throws -> SharedZenzModel {
+    ///   - body: 取得した共有モデルを使って実行する処理
+    /// - Returns: bodyが返した結果
+    /// - Throws: モデルの読み込みまたはbodyの処理に失敗した場合
+    func withModel<Result>(
+        path: String,
+        deviceConfig: ZenzaiDeviceConfig,
+        _ body: (SharedZenzModel) throws -> Result
+    ) throws -> Result {
         try self.lock.withLock {
-            let key = Self.cacheKey(path: path, deviceConfig: deviceConfig) as NSString
-            if let cached = self.cache.object(forKey: key) {
-                return cached
-            }
-            let model = try Self.modelConstructor(path, deviceConfig)
-            self.cache.setObject(model, forKey: key)
-            return model
+            let key = Self.cacheKey(path: path, deviceConfig: deviceConfig)
+            return try self.cache.value(
+                forKey: key,
+                load: { try Self.modelConstructor(path, deviceConfig) },
+                use: body
+            )
         }
     }
 
@@ -903,7 +989,7 @@ final class SharedZenzModelCache: @unchecked Sendable {
         "\(path)#\(deviceConfig.deviceName ?? "")#\(deviceConfig.gpuLayers)"
     }
 
-    private let cache = NSCache<NSString, SharedZenzModel>()
+    private var cache = ZenzSingleEntryCache<SharedZenzModel>()
     private let lock = NSLock()
 }
 
@@ -1244,39 +1330,42 @@ final class ZenzContext {
         path: String,
         deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig()
     ) throws -> ZenzContext {
-        let sharedModel = try SharedZenzModelCache.shared.model(
+        // [Hazkey Community Patch] コンテキストの構築が成功してから共有モデルを保持する
+        // 共有CPUスレッドプールは取得できた場合だけ結び付け、取得できなくても構築は成功とする
+        try SharedZenzModelCache.shared.withModel(
             path: path,
             deviceConfig: deviceConfig
-        )
-        var params = ctx_params(deviceConfig: deviceConfig, recurrent: sharedModel.isRecurrent)
-        #if ZenzaiCPU
-        // CPU 専用: KV / KQV 等の GPU オフロードを完全に無効化
-        params.offload_kqv = false
-        #endif
-        let context = llama_init_from_model(sharedModel.model, params)
-        guard let context else {
-            debug("Could not load context!")
-            throw ZenzError.couldNotLoadContext
-        }
-        let cpuThreadPool = Self.acquireCPUThreadPool(
-            deviceConfig: deviceConfig,
-            threadCount: params.n_threads
-        )
-        let cpuThreadPoolThreadCount = cpuThreadPool == nil ? nil : params.n_threads
-        Self.attachCPUThreadPool(
-            cpuThreadPool,
-            poolThreadCount: cpuThreadPoolThreadCount,
-            contextThreadCount: params.n_threads,
-            to: context
-        )
+        ) { sharedModel in
+            var params = ctx_params(deviceConfig: deviceConfig, recurrent: sharedModel.isRecurrent)
+            #if ZenzaiCPU
+            // CPU 専用: KV / KQV 等の GPU オフロードを完全に無効化
+            params.offload_kqv = false
+            #endif
+            let context = llama_init_from_model(sharedModel.model, params)
+            guard let context else {
+                debug("Could not load context!")
+                throw ZenzError.couldNotLoadContext
+            }
+            let cpuThreadPool = Self.acquireCPUThreadPool(
+                deviceConfig: deviceConfig,
+                threadCount: params.n_threads
+            )
+            let cpuThreadPoolThreadCount = cpuThreadPool == nil ? nil : params.n_threads
+            Self.attachCPUThreadPool(
+                cpuThreadPool,
+                poolThreadCount: cpuThreadPoolThreadCount,
+                contextThreadCount: params.n_threads,
+                to: context
+            )
 
-        return ZenzContext(
-            sharedModel: sharedModel,
-            context: context,
-            deviceConfig: deviceConfig,
-            cpuThreadPool: cpuThreadPool,
-            cpuThreadPoolThreadCount: cpuThreadPoolThreadCount
-        )
+            return ZenzContext(
+                sharedModel: sharedModel,
+                context: context,
+                deviceConfig: deviceConfig,
+                cpuThreadPool: cpuThreadPool,
+                cpuThreadPoolThreadCount: cpuThreadPoolThreadCount
+            )
+        }
     }
 
     func resetContext() throws {

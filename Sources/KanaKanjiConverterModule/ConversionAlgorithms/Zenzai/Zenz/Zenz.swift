@@ -18,9 +18,7 @@ import SwiftUtils
 final class SharedZenzCache: @unchecked Sendable {
     static let shared = SharedZenzCache()
 
-    private init() {
-        self.cache.countLimit = 1
-    }
+    private init() {}
 
     /// 要求されたモデルURLとデバイス構成に対応するZenzを返す
     ///
@@ -38,20 +36,20 @@ final class SharedZenzCache: @unchecked Sendable {
     /// - Throws: モデルやコンテキストの読み込みに失敗した場合
     func zenz(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig, backend: ZenzaiBackend = .zenz) throws -> Zenz {
         try self.lock.withLock {
-            let key = Self.cacheKey(resourceURL: resourceURL, deviceConfig: deviceConfig) as NSString
-            if !backend.isRecurrent, let cached = self.cache.object(forKey: key) {
+            let key = Self.cacheKey(resourceURL: resourceURL, deviceConfig: deviceConfig)
+            if !backend.isRecurrent, let cached = self.cache.value(forKey: key) {
                 return cached
             }
             // [Hazkey Community Patch] 再帰型モデルを共有キャッシュから外す (上流はbackendの指定だけで判定する)
             if backend.isRecurrent {
-                self.cache.removeAllObjects()
+                self.cache.removeAll()
             }
             let zenz = try Zenz(resourceURL: resourceURL, deviceConfig: deviceConfig, backend: backend)
             if zenz.isRecurrent || backend.isRecurrent {
-                self.cache.removeAllObjects()
+                self.cache.removeAll()
                 return zenz
             }
-            self.cache.setObject(zenz, forKey: key)
+            self.cache.set(zenz, forKey: key)
             return zenz
         }
     }
@@ -68,7 +66,8 @@ final class SharedZenzCache: @unchecked Sendable {
         "\(resourceURL.absoluteString)#\(deviceConfig.deviceName ?? "")#\(deviceConfig.gpuLayers)"
     }
 
-    private let cache = NSCache<NSString, Zenz>()
+    // [Hazkey Community Patch] 最後に成功したZenzだけを1件保持する
+    private var cache = ZenzSingleEntryCache<Zenz>()
     private let lock = NSLock()
 }
 

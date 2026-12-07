@@ -132,3 +132,77 @@ final class ZenzDeviceConfigPropagationTests: XCTestCase {
         )
     }
 }
+
+// [Hazkey Community Patch] 単一保持キャッシュの失敗時維持と成功時解放の回帰テスト
+/// 単一保持キャッシュが失敗時に前の保持を残し、成功時に解放して入れ替えることを検証する
+///
+/// 実モデルやグローバルなmodelConstructorは使わず、偽の参照型だけで検証する
+final class ZenzSingleEntryCacheTests: XCTestCase {
+    /// キャッシュ解放をweak参照で観測するための偽の参照型
+    private final class FakeEntry {}
+
+    /// 処理失敗を確認するための送出用エラー
+    private struct FakeUseError: Error {}
+
+    /// use失敗時は前の保持を残し、use成功時だけ古い保持を解放して差し替えることを検証する
+    func testValueKeepsPreviousEntryOnUseFailureAndReleasesItOnReplacement() {
+        var cache = ZenzSingleEntryCache<FakeEntry>()
+        weak var weakA: FakeEntry?
+        weak var weakBFromFailure: FakeEntry?
+        weak var weakB: FakeEntry?
+
+        do {
+            let entryA = FakeEntry()
+            weakA = entryA
+            let resultA = cache.value(
+                forKey: "model-a",
+                load: { entryA },
+                use: { _ in "ok-a" }
+            )
+            XCTAssertEqual(resultA, "ok-a")
+        }
+
+        XCTAssertNotNil(weakA, "cache must retain entry A after initial registration")
+        XCTAssertEqual(cache.heldKey, "model-a")
+        XCTAssertTrue(cache.heldValue === weakA)
+
+        // use失敗時は保持をAのまま維持し、Bは登録しない
+        XCTAssertThrowsError(
+            try cache.value(
+                forKey: "model-b",
+                load: {
+                    let entryB = FakeEntry()
+                    weakBFromFailure = entryB
+                    return entryB
+                },
+                use: { _ in throw FakeUseError() }
+            )
+        ) { error in
+            XCTAssertTrue(error is FakeUseError)
+        }
+
+        XCTAssertNotNil(weakA, "cache must keep retaining entry A when using B fails")
+        XCTAssertNil(weakBFromFailure, "failed entry B must not be retained by cache")
+        XCTAssertEqual(cache.heldKey, "model-a")
+        XCTAssertTrue(cache.heldValue === weakA)
+        XCTAssertNil(cache.value(forKey: "model-b"))
+
+        // use成功時は保持をBへ差し替え、他に参照のないAを解放する
+        do {
+            let entryB = FakeEntry()
+            weakB = entryB
+            let resultB = cache.value(
+                forKey: "model-b",
+                load: { entryB },
+                use: { _ in "ok-b" }
+            )
+            XCTAssertEqual(resultB, "ok-b")
+        }
+
+        XCTAssertNil(weakA, "entry A must be released once entry B replaces it")
+        XCTAssertNotNil(weakB, "cache must retain entry B after successful use")
+        XCTAssertEqual(cache.heldKey, "model-b")
+        XCTAssertTrue(cache.heldValue === weakB)
+        XCTAssertNil(cache.value(forKey: "model-a"))
+    }
+}
