@@ -1917,7 +1917,7 @@ final class ZenzContext {
         if self.isJinenModel {
             // [Hazkey Community Patch]
             // jinen (Qwen3) 系はNFKC正規化済みテキストで学習されているためzenz用の空白置換や改行削除は適用しない
-            return text.precomposedStringWithCompatibilityMapping
+            return text.hazkeyNFKC
         }
         return self.preprocessText(text: text)
     }

@@ -5,7 +5,7 @@ import XCTest
 // [Hazkey Community Patch]
 final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
     private let identity: (String) -> String = { $0 }
-    private let nfkc: (String) -> String = { $0.precomposedStringWithCompatibilityMapping }
+    private let nfkc: (String) -> String = { $0.hazkeyNFKC }
     private let zenzNormalize: (String) -> String = {
         $0.replacingOccurrences(of: " ", with: "\u{3000}").replacingOccurrences(of: "\n", with: "")
     }
@@ -211,6 +211,17 @@ final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
             normalize: self.nfkc
         )
         XCTAssertEqual(count, 1)
+    }
+
+    func testHazkeyNFKCComposesHalfwidthVoicedKana() {
+        XCTAssertEqual("ｶﾞｲﾄﾞ".hazkeyNFKC, "ガイド")
+        XCTAssertEqual("ﾊﾟｿｺﾝ①Ａ".hazkeyNFKC, "パソコン1A")
+        let count = ZenzCandidateEvaluator.reusableAddressedTokenCount(
+            candidateTokenPieces: self.pieces(["ガイ", "ド"]),
+            prefixConstraint: Kana2Kanji.PrefixConstraint(Array("ｶﾞｲﾄﾞ".utf8)),
+            normalize: self.nfkc
+        )
+        XCTAssertEqual(count, 2)
     }
 
     func testReusableAddressedTokenCountNormalizesSpaceForZenz() {

@@ -197,7 +197,7 @@ final class ZenzJinenPersonaTests: XCTestCase {
         )
         // ㍿はNFKCで4文字に広がるため、25個並べると正規化後の25文字で切れる
         let many = String(repeating: "㍿", count: 25)
-        let expectedP = String((many.precomposedStringWithCompatibilityMapping).suffix(25))
+        let expectedP = String((many.hazkeyNFKC).suffix(25))
         XCTAssertEqual(expectedP.count, 25)
         XCTAssertEqual(
             self.prompt(for: self.v3(profile: many)),

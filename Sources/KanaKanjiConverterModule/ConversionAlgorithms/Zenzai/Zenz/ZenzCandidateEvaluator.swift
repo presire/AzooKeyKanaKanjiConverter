@@ -599,7 +599,7 @@ struct ZenzCandidateEvaluator {
             guard let rawProfile = original.profile else {
                 return adjusted
             }
-            let trimmed = rawProfile.precomposedStringWithCompatibilityMapping
+            let trimmed = rawProfile.hazkeyNFKC
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 return adjusted

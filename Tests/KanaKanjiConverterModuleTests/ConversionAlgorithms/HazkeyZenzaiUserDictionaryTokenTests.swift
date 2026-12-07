@@ -9,7 +9,7 @@ import XCTest
 final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
     private let identity: (String) -> String = { $0 }
     /// jinen (`ZenzContext.normalizeForModel(_:)`) と同じNFKC
-    private let nfkc: (String) -> String = { $0.precomposedStringWithCompatibilityMapping }
+    private let nfkc: (String) -> String = { $0.hazkeyNFKC }
     /// zenz (`ZenzContext.normalizeForModel(_:)`) と同じ空白と改行の置換
     private let zenzNormalize: (String) -> String = {
         $0.replacingOccurrences(of: " ", with: "\u{3000}").replacingOccurrences(of: "\n", with: "")
@@ -120,10 +120,10 @@ final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
 
     func testMaskLeavesUserDictionaryWordUnprotectedWhenItsBoundaryIsInsideACharacter() {
         // ｶ + ﾞ は1文字 (書記素) なので、その間にある語の境界は符号化後の列に対応させない
-        // (このNFKCは カ + U+3099 を返し、正規化後の先頭部分の比較だけでは境界を検出できない)
+        // (NFKCは ｶﾞ を ガ へ合成するため、正規化後の先頭部分の比較だけでは境界を検出できない)
         let data = [userDictionary("ｶ", "カ"), element("ﾞｰ", "ー")]
         XCTAssertEqual(
-            mask("ｶﾞｰ", data, pieces(["カ", "\u{3099}ー"]), normalize: nfkc),
+            mask("ｶﾞｰ", data, pieces(["ガ", "ー"]), normalize: nfkc),
             [false, false]
         )
         XCTAssertEqual(

@@ -460,11 +460,11 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
         // 同じノードでも直前の累積バイト数が違えば切り取り位置が変わる
         XCTAssertEqual(
             Kana2Kanji.normalizedComparisonSegment(prevTotal: 3, word: sharedWord, fixedByteCount: 7),
-            Array("A①".utf8) + Array("ｶﾞ".precomposedStringWithCompatibilityMapping.utf8)
+            Array("A①".utf8) + Array("ｶﾞ".hazkeyNFKC.utf8)
         )
         XCTAssertEqual(
             Kana2Kanji.normalizedComparisonSegment(prevTotal: 6, word: sharedWord, fixedByteCount: 7),
-            Array("A".utf8) + Array("①ｶﾞ".precomposedStringWithCompatibilityMapping.utf8)
+            Array("A".utf8) + Array("①ｶﾞ".hazkeyNFKC.utf8)
         )
         XCTAssertNotEqual(
             Kana2Kanji.normalizedComparisonSegment(prevTotal: 3, word: sharedWord, fixedByteCount: 7),
@@ -501,7 +501,7 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
             ],
             surfaceCount: 1
         )
-        let wholeNFKC = "ｶﾞ".precomposedStringWithCompatibilityMapping
+        let wholeNFKC = "ｶﾞ".hazkeyNFKC
         let wholeConstraint = Kana2Kanji.PrefixConstraint(
             Array("ｶﾞ".utf8),
             hasEOS: true,
@@ -543,7 +543,7 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
         // 境界が文字クラスタの間にある場合は後半だけがNFKCで変換される
         let boundaryWord = "Ａｷﾞ"
         let boundaryPrefix = Array("Ａ".utf8)
-        let boundaryRemainderNFKC = Array("ｷﾞ".precomposedStringWithCompatibilityMapping.utf8)
+        let boundaryRemainderNFKC = Array("ｷﾞ".hazkeyNFKC.utf8)
         let boundaryExpected = boundaryPrefix + boundaryRemainderNFKC
         let boundarySegment = Kana2Kanji.normalizedComparisonSegment(prevTotal: 0, word: boundaryWord, fixedByteCount: 3)
         XCTAssertEqual(boundarySegment, boundaryExpected)
@@ -557,7 +557,7 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
             boundaryRemainderNFKC,
             "fixedByteCountより後ろだけを現在のプラットフォームのNFKCで正規化する"
         )
-        let wholeBoundaryNFKC = Array(boundaryWord.precomposedStringWithCompatibilityMapping.utf8)
+        let wholeBoundaryNFKC = Array(boundaryWord.hazkeyNFKC.utf8)
         if wholeBoundaryNFKC != boundaryExpected {
             XCTAssertNotEqual(
                 boundarySegment,
@@ -906,14 +906,12 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
     }
 
     // [Hazkey Community Patch]
-    /// 正準等価だがFoundationのNFKC出力が異なる表記を混同しないことを確かめる
+    /// 正準等価で生UTF-8バイト列が異なる2表記を、どちらも候補として残すことを確かめる
     ///
-    /// Swiftの文字列等値判定では同じ文字列になる2表記でも、生UTF-8バイト列が異なりNFKCの結果も異なる場合がある
+    /// Swiftの文字列等値判定では同じ文字列になるが、生UTF-8バイト列は異なる
     ///
-    /// 表記のキャッシュを文字列で共有すると、異なるバイト列の候補が同じ比較セグメントへ統合されてしまう
-    ///
-    /// 期待する残存候補は現在のプラットフォームの normalizedComparisonSegment から求め、挿入順とN_bestの全組み合わせで一致を確かめる
-    func testJinenNFKCCanonicallyEqualStringsWithDistinctFoundationNFKCDoNotCollide() {
+    /// 挿入順とN_bestの全組み合わせで、NFKCが一致する2表記がどちらも残ることを確かめる
+    func testJinenNFKCCanonicallyEqualStringsKeepBothByteForms() {
         let (_, state, kanaKanji) = self.makePlainState()
         let composed = "\u{0CCB}"
         let decomposed = "\u{0CCA}\u{0CD5}"
@@ -923,10 +921,7 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
         }
         let normalizedComposed = normalized(composed)
         let normalizedDecomposed = normalized(decomposed)
-        let normalizationsDiffer = normalizedComposed != normalizedDecomposed
-        #if os(Linux)
-        XCTAssertTrue(normalizationsDiffer, "LinuxのFoundationは正準等価な2表記を異なるNFKCバイト列へ写す")
-        #endif
+        XCTAssertEqual(normalizedComposed, normalizedDecomposed, "hazkeyNFKCは正準等価な2表記を同じバイト列へ写す")
         let constraint = Kana2Kanji.PrefixConstraint(
             normalizedComposed,
             hasEOS: true,
@@ -964,13 +959,12 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
                 resultsByOrder.append(actual)
             }
         }
-        if normalizationsDiffer {
-            XCTAssertEqual(
-                resultsByOrder,
-                Array(repeating: [Array(composed.utf8)], count: resultsByOrder.count),
-                "NFKCが異なる環境では両方の挿入順とN_bestで composed だけが残り順序依存がない"
-            )
-        }
+        let bothForms = [Array(composed.utf8), Array(decomposed.utf8)].sorted { $0.lexicographicallyPrecedes($1) }
+        XCTAssertEqual(
+            resultsByOrder,
+            Array(repeating: bothForms, count: resultsByOrder.count),
+            "両方の挿入順とN_bestで2表記がどちらも残り順序依存がない"
+        )
     }
 
     // [Hazkey Community Patch]

@@ -17,7 +17,7 @@ extension Kana2Kanji {
         guard let string = String(bytes: bytes, encoding: .utf8) else {
             return bytes
         }
-        return Array(string.precomposedStringWithCompatibilityMapping.utf8)
+        return Array(string.hazkeyNFKC.utf8)
     }
 
     // [Hazkey Community Patch]
@@ -31,7 +31,7 @@ extension Kana2Kanji {
         if string.utf8.allSatisfy({ $0 < 0x80 }) {
             return Array(string.utf8)
         }
-        return Array(string.precomposedStringWithCompatibilityMapping.utf8)
+        return Array(string.hazkeyNFKC.utf8)
     }
 
     // [Hazkey Community Patch]
@@ -133,9 +133,7 @@ extension Kana2Kanji {
 
         /// ノード表記の生UTF-8バイト列ごとの全体セグメント範囲
         ///
-        /// FoundationのNFKC出力は、Swiftが正準等価とみなす文字列の間でも異なるバイト列になる場合がある
-        ///
-        /// 文字列の等値判定をキーにすると異なる生バイト列が同じ範囲へ統合されるため、生UTF-8バイト列をキーにする
+        /// Swiftの文字列等値判定は正準等価な表記を同じとみなすため、表記の生UTF-8バイト列をキーにする
         ///
         /// まず fullRangeTable を引き、外れた場合だけ生UTF-8バイト列をキーにこの表を引く
         ///
@@ -309,7 +307,7 @@ extension Kana2Kanji {
                 if rawBytes.allSatisfy({ $0 < 0x80 }) {
                     self.storage.append(contentsOf: rawBytes)
                 } else {
-                    self.storage.append(contentsOf: word.precomposedStringWithCompatibilityMapping.utf8)
+                    self.storage.append(contentsOf: word.hazkeyNFKC.utf8)
                 }
                 let range = start ..< self.storage.count
                 self.fullRangeByRawUTF8[rawBytes] = range

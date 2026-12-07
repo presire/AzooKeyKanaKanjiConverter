@@ -64,7 +64,7 @@ final class HazkeyZenzaiUserDictionarySurfaceConstraintTests: XCTestCase {
             tokens: ["平成", "の", "機械"],
             acceptedTokenCount: 2,
             modelPiece: "機会",
-            normalize: { $0.precomposedStringWithCompatibilityMapping }
+            normalize: { $0.hazkeyNFKC }
         )
         XCTAssertEqual(String(decoding: constraint, as: UTF8.self), "㍻の機会")
         let texts = self.redraftTexts(reading: "へいせいのきかい", userWord: userWord, constraint: constraint)

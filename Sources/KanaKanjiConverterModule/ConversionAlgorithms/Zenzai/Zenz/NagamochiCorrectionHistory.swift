@@ -23,7 +23,7 @@ struct NagamochiCorrectionTerm: Codable, Hashable {
     }
 
     static func normalize(_ reading: String) -> String {
-        reading.precomposedStringWithCompatibilityMapping.toKatakana().filter { !$0.isWhitespace }
+        reading.hazkeyNFKC.toKatakana().filter { !$0.isWhitespace }
     }
 }
 
