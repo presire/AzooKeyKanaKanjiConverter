@@ -224,6 +224,43 @@ final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
+    /// 省略の対象の全文字が、単独でも前後に並べても Foundation の正規化と同じバイト列になることを確かめる
+    func testHazkeyNFKCSkipMatchesFoundationForEveryStableScalar() {
+        let foundationNFKC: (String) -> String = {
+            $0.decomposedStringWithCompatibilityMapping.precomposedStringWithCanonicalMapping
+        }
+        let stable = (0 ... 0x10FFFF).compactMap(Unicode.Scalar.init).filter(String.isNFKCStableScalar)
+        let kana = stable.filter { $0.value < 0x3400 }
+        for scalar in stable {
+            let single = String(scalar)
+            XCTAssertEqual(Array(single.hazkeyNFKC.utf8), Array(foundationNFKC(single).utf8), "U+\(String(scalar.value, radix: 16))")
+        }
+        for first in kana {
+            for second in kana {
+                let pair = String(first) + String(second)
+                XCTAssertEqual(Array(pair.hazkeyNFKC.utf8), Array(foundationNFKC(pair).utf8), pair)
+            }
+        }
+        for scalar in stable where scalar.value >= 0x3400 {
+            let text = "か" + String(scalar) + "ー"
+            XCTAssertEqual(Array(text.hazkeyNFKC.utf8), Array(foundationNFKC(text).utf8), text)
+        }
+    }
+
+    /// NFKC で変化する文字を含む文字列は、従来どおり正規化されることを確かめる
+    func testHazkeyNFKCNormalizesStringsWithUnstableScalars() {
+        let foundationNFKC: (String) -> String = {
+            $0.decomposedStringWithCompatibilityMapping.precomposedStringWithCanonicalMapping
+        }
+        let cases = ["゛", "゜", "か゛", "ゟ", "ヿ", "あ\u{3000}い", "\u{2F00}", "\u{FA19}", "ｶﾞ", "Ａ", "①", "㈱", "か\u{3099}", "A\u{030A}", "あ\u{0}ｶﾞ", "漢字ｶﾞかな"]
+        for text in cases {
+            XCTAssertFalse(text.unicodeScalars.allSatisfy(String.isNFKCStableScalar), text)
+            XCTAssertEqual(Array(text.hazkeyNFKC.utf8), Array(foundationNFKC(text).utf8), text)
+        }
+        XCTAssertEqual("漢字ｶﾞ".hazkeyNFKC, "漢字ガ")
+        XCTAssertEqual("が".hazkeyNFKC, "が")
+    }
+
     func testReusableAddressedTokenCountNormalizesSpaceForZenz() {
         let count = ZenzCandidateEvaluator.reusableAddressedTokenCount(
             candidateTokenPieces: self.pieces(["あ", "\u{3000}", "い"]),
