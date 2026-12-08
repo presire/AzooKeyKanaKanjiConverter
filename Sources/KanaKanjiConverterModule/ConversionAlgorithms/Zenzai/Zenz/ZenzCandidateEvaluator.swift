@@ -248,7 +248,7 @@ struct ZenzCandidateEvaluator {
         // candidateTokenPiecesを1回だけ生成して共有する
         let needsLearnedPriorities = candidate.data.contains(where: { $0.metadata.contains(.isLearned) })
         let needsUserDictionaryProtection = candidate.data.contains(where: wordProtection.protects)
-        let candidateTokenPieces: [[UInt8]] = if reusesAddressedPrefix || needsLearnedPriorities || needsUserDictionaryProtection {
+        var candidateTokenPieces: [[UInt8]] = if reusesAddressedPrefix || needsLearnedPriorities || needsUserDictionaryProtection {
             candidateTokens.map { context.tokenToPiece(token: $0).map { UInt8(bitPattern: $0) } }
         } else {
             []
@@ -263,10 +263,10 @@ struct ZenzCandidateEvaluator {
             0
         }
 
-        let tokens = promptTokens + candidateTokens
+        var tokens = promptTokens + candidateTokens
         let startOffset = promptTokens.count - 1 + addressedTokenCount
         let n_vocab = Int(context.vocabSize)
-        let learnedTokenPriorities: [Float]? = if needsLearnedPriorities {
+        var learnedTokenPriorities: [Float]? = if needsLearnedPriorities {
             Self.learnedTokenPriorities(
                 candidateText: candidate.text,
                 data: candidate.data,
@@ -279,7 +279,7 @@ struct ZenzCandidateEvaluator {
         // [Hazkey Community Patch]
         // ユーザ辞書の語の範囲に収まる候補のトークン。位置は実際の candidateTokens の復号結果で決める
         // 要求で指定された学習語も、ユーザ辞書の語と同じく保護する (Kana2Kanji.ZenzaiWordProtection)
-        let userDictionaryProtection: UserDictionaryProtection? = if needsUserDictionaryProtection {
+        var userDictionaryProtection: UserDictionaryProtection? = if needsUserDictionaryProtection {
             Self.userDictionaryProtection(
                 candidateText: candidate.text,
                 data: candidate.data,
@@ -343,6 +343,71 @@ struct ZenzCandidateEvaluator {
         defer {
             if vocabScanNanoseconds > 0 {
                 ZenzInferencePerf.shared.count { $0.vocabScanNanoseconds &+= vocabScanNanoseconds }
+            }
+        }
+
+        // [Hazkey Community Patch]
+        // 予測トークンが候補の続きと一致するときは、候補を不合格にせず、予測トークンの区切りに合わせて評価を続ける
+        // Jinenのように複数文字のトークンを持つモデルでは、予測「短」と候補「短期」のように、文字は合っていて区切りだけが違うことがある
+        // ここで不合格にすると、同じ候補が新しい制約も満たすので、zenzai.swiftの制約ループが打ち切ってしまう
+        // 区切り直しは回数だけで制限し、経過時間は見ない (評価結果をキャッシュするため、同じ入力には同じ結果を返す)
+        var retokenizationCount = 0
+        var retokenizedIndex: Int? = nil
+        var normalizedEvaluationBytes: [UInt8]? = nil
+        func piece(_ token: NeuralToken) -> [UInt8] {
+            context.tokenToPiece(token: token).map { UInt8(bitPattern: $0) }
+        }
+        func retokenizedTail(at i: Int, maxPiece: [UInt8]) -> [NeuralToken]? {
+            let evaluationBytes = normalizedEvaluationBytes ?? Array(context.normalizeForModel(candidateTextForEvaluation).utf8)
+            normalizedEvaluationBytes = evaluationBytes
+            let decoded = decodeCandidatePieces(upTo: i)
+            guard evaluationBytes.starts(with: decoded) else {
+                return nil
+            }
+            guard case .retokenize(let rest) = Self.argmaxPieceAlignment(
+                candidateRemainder: Array(evaluationBytes[decoded.count...]),
+                candidatePiece: piece(tokens[i]),
+                maxPiece: maxPiece
+            ) else {
+                return nil
+            }
+            if rest.isEmpty {
+                return []
+            }
+            // 残りは正規化済みなので、encodeRawでそのままトークンに分ける
+            // 分けたトークンを戻した文字列が残りと一致しない場合 (先頭に空白が付くなど) は区切り直さない
+            let tail = context.encodeRaw(rest, addBOS: false, addEOS: false)
+            guard !tail.isEmpty, tail.flatMap(piece) == Array(rest.utf8) else {
+                return nil
+            }
+            // トークンが増えて、評価に渡す数 (末尾の1個を除く) がモデルの上限を超える場合は区切り直さない
+            guard i + tail.count <= context.maxEvaluationTokenCount else {
+                return nil
+            }
+            return tail
+        }
+        func applyRetokenization(at i: Int, maxToken: NeuralToken, tail: [NeuralToken]) {
+            tokens = Array(tokens[..<i]) + [maxToken] + tail
+            guard needsLearnedPriorities || needsUserDictionaryProtection else {
+                return
+            }
+            candidateTokenPieces = tokens[promptTokens.count...].map(piece)
+            if needsLearnedPriorities {
+                learnedTokenPriorities = Self.learnedTokenPriorities(
+                    candidateText: candidate.text,
+                    data: candidate.data,
+                    candidateTokenPieces: candidateTokenPieces,
+                    normalize: context.normalizeForModel
+                )
+            }
+            if needsUserDictionaryProtection {
+                userDictionaryProtection = Self.userDictionaryProtection(
+                    candidateText: candidate.text,
+                    data: candidate.data,
+                    candidateTokenPieces: candidateTokenPieces,
+                    normalize: context.normalizeForModel,
+                    isProtected: wordProtection.protects
+                )
             }
         }
 
@@ -465,8 +530,16 @@ struct ZenzCandidateEvaluator {
                     let wholeResult = String(data: data, encoding: .utf8) ?? ""
                     return finish(.wholeResult(wholeResult))
                 case .fixRequired:
-                    let bytes = constraintPrefix()
-                        + context.tokenToPiece(token: maxItem.token).map { UInt8(bitPattern: $0) }
+                    let maxPiece = piece(maxItem.token)
+                    if retokenizationCount < Self.maxArgmaxRetokenizations,
+                       let tail = retokenizedTail(at: i, maxPiece: maxPiece) {
+                        applyRetokenization(at: i, maxToken: maxItem.token, tail: tail)
+                        retokenizationCount += 1
+                        retokenizedIndex = i
+                        score += maxItem.logit
+                        return nil
+                    }
+                    let bytes = constraintPrefix() + maxPiece
                     return finish(
                         .fixRequired(
                             prefixConstraint: bytes
@@ -496,33 +569,43 @@ struct ZenzCandidateEvaluator {
             return nil
         }
 
-        let firstTokenIndex = startOffset + 1
-        if firstTokenIndex < tokens.endIndex {
-            // token i の判定に必要なのは token i - 1 のlogitsまでなので、
-            // 最終候補token自体はdecodeしない。
+        // [Hazkey Community Patch]
+        // 区切り直した後は、その位置のlogitsを取り直して続きを評価する
+        // 前回のlogitsは次の呼び出しで無効になるため使わない
+        var logitsStartIndex = startOffset
+        var firstTokenIndex = startOffset + 1
+        // [Hazkey Community Patch] 再帰型モデルは打鍵の間で変わらない接頭辞の状態を使い回す
+        let stablePrefixCount = context.stablePrefixTokenCount(
+            prompt: prompt,
+            promptTokens: promptTokens,
+            memoizationCache: memoizationCache
+        )
+        while firstTokenIndex < tokens.endIndex {
+            // token iの判定に必要なのはtoken i - 1のlogitsまでなので、
+            // 最終候補token自体はdecodeしない
             let evaluationTokens = Array(tokens.dropLast())
-            // [Hazkey Community Patch] 再帰型モデルは打鍵の間で変わらない接頭辞の状態を使い回す
-            let stablePrefixCount = context.stablePrefixTokenCount(
-                prompt: prompt,
-                promptTokens: promptTokens,
-                memoizationCache: memoizationCache
-            )
             guard let logits = context.evaluationLogits(
                 tokens: evaluationTokens,
-                startOffset: startOffset,
+                startOffset: logitsStartIndex,
                 isRichEvaluation: requestRichCandidates,
                 stablePrefixCount: stablePrefixCount
             ) else {
                 debug("logits unavailable")
                 return .error
             }
+            retokenizedIndex = nil
             if let result = evaluateTokenRange(
                 firstTokenIndex ..< tokens.endIndex,
                 logits: logits,
-                logitsStartIndex: startOffset
+                logitsStartIndex: logitsStartIndex
             ) {
                 return result
             }
+            guard let index = retokenizedIndex else {
+                break
+            }
+            logitsStartIndex = index
+            firstTokenIndex = index + 1
         }
         return finish(
             .pass(
@@ -686,6 +769,48 @@ struct ZenzCandidateEvaluator {
         case .wholeResult(let wholeResult):
             return .wholeResult(String(decoding: fixed, as: UTF8.self) + wholeResult)
         }
+    }
+
+    /// 1回の候補評価で、予測トークンに合わせて区切り直す回数の上限
+    ///
+    /// - Note: [Hazkey Community Patch]
+    static let maxArgmaxRetokenizations = 8
+
+    /// 予測トークンと候補の続きの関係
+    ///
+    /// - Note: [Hazkey Community Patch]
+    enum ArgmaxPieceAlignment: Equatable {
+        /// 予測トークンが候補の続きの先頭と一致する
+        ///
+        /// remainderは、予測トークンの後に残る候補の文字列
+        case retokenize(remainder: String)
+        /// 予測トークンが候補の続きと一致しない
+        case mismatch
+    }
+
+    /// 不合格になった位置で、予測トークンに合わせて候補を区切り直せるかを判定する
+    ///
+    /// 予測トークンが候補のトークンと異なり、候補の続きの先頭と一致するときだけ区切り直す
+    /// 予測トークンの後に残る部分が文字の途中で始まる場合は区切り直さない
+    ///
+    /// - Parameters:
+    ///   - candidateRemainder: 不合格になった位置から後ろの候補 (正規化済みのバイト列)
+    ///   - candidatePiece: 不合格になった位置の候補のトークン (バイト列)
+    ///   - maxPiece: モデルが予測したトークン (バイト列)
+    /// - Returns: 区切り直せるときは残りの文字列を持つretokenize、それ以外はmismatch
+    /// - Note: [Hazkey Community Patch]
+    static func argmaxPieceAlignment(
+        candidateRemainder: [UInt8],
+        candidatePiece: [UInt8],
+        maxPiece: [UInt8]
+    ) -> ArgmaxPieceAlignment {
+        guard !maxPiece.isEmpty, maxPiece != candidatePiece, candidateRemainder.starts(with: maxPiece) else {
+            return .mismatch
+        }
+        guard let remainder = String(validating: candidateRemainder.dropFirst(maxPiece.count), as: UTF8.self) else {
+            return .mismatch
+        }
+        return .retokenize(remainder: remainder)
     }
 
     // [Hazkey Community Patch]

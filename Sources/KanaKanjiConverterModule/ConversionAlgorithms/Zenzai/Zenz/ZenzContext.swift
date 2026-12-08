@@ -1964,6 +1964,15 @@ final class ZenzContext {
         self.tokenize(text: text, add_bos: addBOS, add_eos: addEOS)
     }
 
+    /// 候補評価で一度に読ませられるトークン数の上限
+    ///
+    /// バッチとKVキャッシュの小さい方
+    ///
+    /// - Note: [Hazkey Community Patch]
+    var maxEvaluationTokenCount: Int {
+        min(Int(self.n_len), Int(llama_n_ctx(self.context)))
+    }
+
     /// 候補評価用のシーケンスでロジットを計算する
     ///
     /// - Parameters:
