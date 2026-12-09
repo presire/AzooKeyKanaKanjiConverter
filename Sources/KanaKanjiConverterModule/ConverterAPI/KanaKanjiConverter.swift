@@ -639,7 +639,13 @@ public final class KanaKanjiConverter {
     ///   - dicdata: ユーザ辞書エントリです。動的ユーザ辞書エントリは検索効率が悪いため、現実的な件数に抑えてください。
     ///   - shortcuts: ユーザショートカットエントリです。Rubyに完全一致する場合のみ利用されます。こちらも現実的な件数に抑えてください。
     public func importDynamicUserDictionary(_ dicdata: [DicdataElement], shortcuts: [DicdataElement] = []) {
+        // [Hazkey Community Patch] 変更前か変更後に語があれば、前の辞書から作った変換結果を全セッションで捨てる
+        let hadEntries = !self.dicdataStoreState.dynamicUserDictionary.isEmpty
+            || !self.dicdataStoreState.dynamicUserShortcuts.isEmpty
         self.dicdataStoreState.importDynamicUserDictionary(dicdata, shortcuts: shortcuts)
+        if hadEntries || !dicdata.isEmpty || !shortcuts.isEmpty {
+            self.invalidateDictionaryDependentCaches()
+        }
     }
 
     public func updateUserDictionaryURL(_ newURL: URL, forceReload: Bool = false) {
@@ -692,15 +698,15 @@ public final class KanaKanjiConverter {
             return false
         }
         if wasEnabled != enabled {
-            self.invalidateSupplementalDictionaryDependentCaches()
+            self.invalidateDictionaryDependentCaches()
         }
         return true
     }
 
-    /// 補助辞書の有効フラグが変わった後に変更前の辞書から作った変換結果を再利用しないよう破棄する
+    /// 補助辞書の有効フラグや動的ユーザ辞書が変わった後に、変更前の辞書から作った変換結果を再利用しないよう全セッションで破棄する
     ///
     /// 利用者が明示的に受け入れた予測候補と学習用の直前の確定語だけは保持する
-    private func invalidateSupplementalDictionaryDependentCaches() {
+    private func invalidateDictionaryDependentCaches() {
         self.purgeZenzaiMemoizationCache()
         self.sessions = self.sessions.mapValues { state in
             var next = state
