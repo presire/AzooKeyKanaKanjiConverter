@@ -20,6 +20,11 @@ package final class DicdataStoreState {
     var keyboardLanguage: KeyboardLanguage = .ja_JP
     private(set) var dynamicUserDictionary: [DicdataElement] = []
     private(set) var dynamicUserShortcuts: [DicdataElement] = []
+    // [Hazkey Community Patch]
+    /// dynamicUserDictionaryの読みの索引
+    ///
+    /// importDynamicUserDictionary(_:shortcuts:)で配列と同時に作り直す
+    private(set) var dynamicUserDictionaryIndex = DynamicUserDictionaryIndex()
     var learningMemoryManager: LearningManager
 
     var userDictionaryURL: URL?
@@ -169,6 +174,8 @@ package final class DicdataStoreState {
         self.dynamicUserDictionary.mutatingForEach {
             $0.metadata = .isFromUserDictionary
         }
+        // [Hazkey Community Patch]
+        self.dynamicUserDictionaryIndex = DynamicUserDictionaryIndex(rubies: self.dynamicUserDictionary.lazy.map(\.ruby))
         self.dynamicUserShortcuts = shortcuts
         self.dynamicUserShortcuts.mutatingForEach {
             $0.metadata = .isFromUserDictionary

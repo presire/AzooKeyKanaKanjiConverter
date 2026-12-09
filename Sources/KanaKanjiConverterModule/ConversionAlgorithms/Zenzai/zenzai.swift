@@ -142,10 +142,28 @@ extension Kana2Kanji {
             protection: ZenzaiWordProtection = ZenzaiWordProtection(),
             normalizesUnfixedConstraintForJinen: Bool = false
         ) -> PrefixConstraint {
+            self.getNewConstraint(
+                for: newInputData,
+                userDictionaryIndex: DynamicUserDictionaryIndex(rubies: userDictionary.lazy.map(\.ruby)),
+                protection: protection,
+                normalizesUnfixedConstraintForJinen: normalizesUnfixedConstraintForJinen
+            )
+        }
+
+        // [Hazkey Community Patch]
+        /// ユーザ辞書の索引 (DicdataStoreState.dynamicUserDictionaryIndex) を使って制約を作る
+        ///
+        /// 打鍵ごとにユーザ辞書の全件を走査しないため、変換ではこちらを使う
+        func getNewConstraint(
+            for newInputData: ComposingText,
+            userDictionaryIndex: DynamicUserDictionaryIndex,
+            protection: ZenzaiWordProtection = ZenzaiWordProtection(),
+            normalizesUnfixedConstraintForJinen: Bool = false
+        ) -> PrefixConstraint {
             self.fixingPrefix(
                 self.getReplaceableConstraint(
                     for: newInputData,
-                    userDictionary: userDictionary,
+                    userDictionaryIndex: userDictionaryIndex,
                     protection: protection,
                     normalizesUnfixedConstraintForJinen: normalizesUnfixedConstraintForJinen
                 ),
@@ -188,21 +206,25 @@ extension Kana2Kanji {
         /// モデルの評価で置き換わりうる制約。
         private func getReplaceableConstraint(
             for newInputData: ComposingText,
-            userDictionary: [DicdataElement],
+            userDictionaryIndex: DynamicUserDictionaryIndex,
             protection: ZenzaiWordProtection,
             normalizesUnfixedConstraintForJinen: Bool
         ) -> PrefixConstraint {
             let newReading = Array(newInputData.convertTarget.toKatakana())
             // [Hazkey Community Patch]
             // 保護する学習語も、ユーザ辞書の語と同じく制約へ引き継がない
-            let userDictionary = userDictionary + protection.learnedWordElements
+            // ユーザ辞書の語は索引で、件数の少ない学習語は全件で調べ、前にある方を使う
+            let learnedWordElements = protection.learnedWordElements
+            func wordStart(completedAfter evaluatedCount: Int) -> Int? {
+                let starts = [
+                    userDictionaryIndex.earliestWordStart(in: newReading, completedAfter: evaluatedCount),
+                    Self.userDictionaryWordStart(in: newReading, completedAfter: evaluatedCount, userDictionary: learnedWordElements),
+                ]
+                return starts.compactMap { $0 }.min()
+            }
             if let satisfyingCandidate {
                 let evaluatedReading = satisfyingCandidate.data.map(\.ruby).joined()
-                let cutoff = Self.userDictionaryWordStart(
-                    in: newReading,
-                    completedAfter: Self.commonPrefixCount(newReading, evaluatedReading),
-                    userDictionary: userDictionary
-                )
+                let cutoff = wordStart(completedAfter: Self.commonPrefixCount(newReading, evaluatedReading))
                 var current = newReading[...]
                 var consumedCount = 0
                 var constraint = [UInt8]()
@@ -236,7 +258,7 @@ extension Kana2Kanji {
                 // [Hazkey Community Patch]
                 // 制約を満たす候補が無い制約には、評価済みの読みの中で揃っていたユーザ辞書の語の表記も残り得る
                 // 引き継ぐと上の分岐と同じく語が固定され得るため、評価済みの読みで始まる語も調べる (completedAfter: 0)
-                if let cutoff = Self.userDictionaryWordStart(in: newReading, completedAfter: 0, userDictionary: userDictionary),
+                if let cutoff = wordStart(completedAfter: 0),
                    cutoff < evaluatedCount {
                     // 制約の表記と読みの対応が分からないため、語の手前で切れない
                     return PrefixConstraint(
@@ -407,7 +429,7 @@ extension Kana2Kanji {
             ).droppedSuffixCount > 0
         var constraint = zenzaiCache?.getNewConstraint(
             for: latticeInputData,
-            userDictionary: dicdataStoreState.dynamicUserDictionary,
+            userDictionaryIndex: dicdataStoreState.dynamicUserDictionaryIndex,
             protection: wordProtection,
             normalizesUnfixedConstraintForJinen: isJinen
         ) ?? PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen)

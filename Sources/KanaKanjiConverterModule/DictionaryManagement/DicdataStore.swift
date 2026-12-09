@@ -658,7 +658,8 @@ public final class DicdataStore {
                 let dynamicUserDictResult = self.getMatchDynamicUserDict(katakanaString, state: state)
                 updated = updated || !dynamicUserDictResult.isEmpty
                 // 辞書の前方一致が途切れた先まで読みが続く単語がある場合、探索を打ち切らない
-                if state.dynamicUserDictionary.contains(where: { $0.ruby.count > katakanaString.count && $0.ruby.hasPrefix(katakanaString) }) {
+                // [Hazkey Community Patch] 全件を走査せず索引で判定する
+                if state.dynamicUserDictionaryIndex.hasLongerReading(withPrefix: katakanaString) {
                     updated = true
                     availableMaxIndex = max(availableMaxIndex, characters.endIndex - 1)
                 }
@@ -1237,8 +1238,21 @@ public final class DicdataStore {
     }
 
     /// 動的ユーザ辞書からrubyに等しい語を返す。
+    ///
+    /// [Hazkey Community Patch] 全件を走査せず索引で引く
     func getMatchDynamicUserDict(_ ruby: some StringProtocol, state: DicdataStoreState) -> [DicdataElement] {
-        state.dynamicUserDictionary.filter {$0.ruby == ruby}
+        Self.dynamicUserDictElements(state.dynamicUserDictionaryIndex.exactMatchIndices(ruby), state: state)
+    }
+
+    // [Hazkey Community Patch]
+    /// 索引の添字を動的ユーザ辞書の要素へ変換する
+    ///
+    /// - Parameters:
+    ///   - indices: 索引が返した添字 (昇順)
+    ///   - state: 辞書の状態
+    /// - Returns: 添字の順の要素
+    private static func dynamicUserDictElements(_ indices: [Int32], state: DicdataStoreState) -> [DicdataElement] {
+        indices.map { state.dynamicUserDictionary[Int($0)] }
     }
 
     // [Hazkey Community Patch]
@@ -1251,27 +1265,15 @@ public final class DicdataStore {
     ///   - state: 辞書の状態
     /// - Returns: 一致した文字数。一致する読みが無い場合は0
     func longestDynamicUserDictPrefixMatchCount(_ characters: [Character], state: DicdataStoreState) -> Int {
-        let katakana = characters.map { $0.toKatakana() }
-        var longest = 0
-        for element in state.dynamicUserDictionary {
-            var matched = 0
-            for (rubyCharacter, character) in zip(element.ruby, katakana) {
-                guard rubyCharacter == character else {
-                    break
-                }
-                matched += 1
-            }
-            longest = max(longest, matched)
-            if longest == katakana.count {
-                break
-            }
-        }
-        return longest
+        // 文字列全体ではなく1文字ずつカタカナにする (結合文字を含む読みで結果が変わらないように)
+        state.dynamicUserDictionaryIndex.longestPrefixMatchCount(characters.lazy.map { $0.toKatakana() })
     }
 
     /// 動的ユーザ辞書からrubyに先頭一致する語を返す。
+    ///
+    /// [Hazkey Community Patch] 全件を走査せず索引で引く
     func getPrefixMatchDynamicUserDict(_ ruby: some StringProtocol, state: DicdataStoreState) -> [DicdataElement] {
-        state.dynamicUserDictionary.filter {$0.ruby.hasPrefix(ruby)}
+        Self.dynamicUserDictElements(state.dynamicUserDictionaryIndex.prefixMatchIndices(ruby), state: state)
     }
 
     /// 動的ユーザ辞書から複数の読みのいずれかに先頭一致する語を返す
@@ -1283,9 +1285,7 @@ public final class DicdataStore {
     ///   - state: 辞書の状態
     /// - Returns: 先頭一致した動的ユーザ辞書の語の一覧
     func getPrefixMatchDynamicUserDict(anyOf rubies: [some StringProtocol], state: DicdataStoreState) -> [DicdataElement] {
-        state.dynamicUserDictionary.filter { data in
-            rubies.contains { data.ruby.hasPrefix($0) }
-        }
+        Self.dynamicUserDictElements(state.dynamicUserDictionaryIndex.prefixMatchIndices(anyOf: rubies), state: state)
     }
 
     private func loadCCLine(_ former: Int) {
