@@ -2,6 +2,7 @@
 // 動的ユーザ辞書の索引 (DynamicUserDictionaryIndex) が、従来の全件走査と同じ結果を返すことを検証する
 // 従来の実装を試験内に写し、同じ辞書と問い合わせで添字を比べる
 @testable import KanaKanjiConverterModule
+import SwiftUtils
 import XCTest
 
 final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
@@ -21,7 +22,6 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
             }
             // 同じ読みの重複も含める
             rubies.append(contentsOf: rubies.prefix(10))
-            let index = DynamicUserDictionaryIndex(rubies: rubies)
             var queries: Set<String> = [""]
             for ruby in rubies {
                 for count in 0 ... ruby.count {
@@ -29,29 +29,79 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
                 }
                 queries.insert(ruby + "ア")
             }
-            for query in queries {
-                XCTAssertEqual(index.exactMatchIndices(query), Self.indices(rubies) { $0 == query }, query)
-                XCTAssertEqual(index.prefixMatchIndices(query), Self.indices(rubies) { $0.hasPrefix(query) }, query)
-                XCTAssertEqual(
-                    index.hasLongerReading(withPrefix: query),
-                    rubies.contains { $0.count > query.count && $0.hasPrefix(query) },
-                    query
-                )
-                XCTAssertEqual(index.longestPrefixMatchCount(Array(query)), Self.linearLongestPrefixMatchCount(rubies, Array(query)), query)
-                let reading = Array(query)
-                for evaluatedCount in 0 ... reading.count + 1 {
-                    XCTAssertEqual(
-                        index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
-                        Self.linearWordStart(rubies, reading, evaluatedCount),
-                        "\(query) \(evaluatedCount)"
-                    )
-                }
-            }
-            let anyOf = Array(queries.prefix(4))
+            Self.assertMatchesLinearScan(rubies: rubies, queries: queries)
+        }
+    }
+
+    /// 半濁点の結合文字 (正準等価) は、合成済みの文字と同じ読みとして扱う
+    func testCombiningHandakutenMatchesLinearScan() {
+        let rubies = ["ハ\u{309A}", "パ", "ハ", "パン", "ハ\u{309A}ン"]
+        Self.assertMatchesLinearScan(rubies: rubies, queries: Self.queries(of: rubies, extra: ["ハ\u{309A}", "パ", "ハ", "パンパ", "ハ\u{309A}ン"]))
+    }
+
+    /// 結合ひらがなを含む読みと問い合わせ (カタカナへの変換後を含む) でも一致する
+    func testCombiningHiraganaMatchesLinearScan() {
+        let hiragana = ["か\u{3099}", "か\u{3099}く", "が"]
+        let rubies = hiragana + hiragana.map { String($0.toKatakana()) } + ["ガ", "ガク"]
+        let extra = ["か\u{3099}", "が", "ガ", "か\u{3099}くか\u{3099}", "ガクガ"]
+        let queries = Self.queries(of: rubies, extra: extra + extra.map { String($0.toKatakana()) })
+        Self.assertMatchesLinearScan(rubies: rubies, queries: queries)
+    }
+
+    /// 英字を含む読みでも一致する
+    func testLatinLettersMatchLinearScan() {
+        let rubies = ["ABC", "アB", "AB", "B", "abc", "ＡＢＣ"]
+        Self.assertMatchesLinearScan(rubies: rubies, queries: Self.queries(of: rubies, extra: ["ABCABC", "アBアB", "xABC", "ＡＢ"]))
+    }
+
+    /// 同じ開始位置で、長い語は評価済みの読みを越えて終わり、短い語は越えない場合も一致する
+    func testEarliestWordStartWithShortAndLongWordsAtSameStart() {
+        let rubies = ["アイ", "アイウエ", "ウエ", "エ"]
+        let reading = Array("アイウエオ")
+        let index = DynamicUserDictionaryIndex(rubies: rubies)
+        for evaluatedCount in 0 ... reading.count + 1 {
             XCTAssertEqual(
-                index.prefixMatchIndices(anyOf: anyOf),
-                Self.indices(rubies) { ruby in anyOf.contains { ruby.hasPrefix($0) } }
+                index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
+                Self.linearWordStart(rubies, reading, evaluatedCount),
+                "\(evaluatedCount)"
             )
+        }
+        // 開始位置0の短い語 (終端2) だけが評価済み以下で、長い語 (終端4) は越える
+        XCTAssertEqual(index.earliestWordStart(in: reading, completedAfter: 2), 0)
+        XCTAssertEqual(index.earliestWordStart(in: reading, completedAfter: 3), 0)
+        XCTAssertNil(index.earliestWordStart(in: reading, completedAfter: 4))
+    }
+
+    /// 辞書語と保護学習語の開始位置は、前にある方を使い、連結した配列の全件走査と一致する
+    func testDictionaryAndLearnedWordStartMatchesConcatenatedLinearScan() {
+        let reading = Array("アイウエオカキク")
+        let cases: [(dictionary: [String], learned: [String])] = [
+            // 学習語が先に始まる
+            (["ウエ", "カキ"], ["アイ"]),
+            // 辞書語が先に始まる
+            (["イウ"], ["エオ", "キク"]),
+            // 同じ位置で始まる
+            (["ウエ"], ["ウエオ"]),
+            // 片方だけ該当する
+            (["ン"], ["オカ"]),
+            ([], ["オカ"]),
+            (["オカ"], []),
+            ([], []),
+        ]
+        for (dictionary, learned) in cases {
+            let index = DynamicUserDictionaryIndex(rubies: dictionary)
+            let learnedElements = learned.map { Self.element("", $0) }
+            let combined = (dictionary + learned).map { Self.element("", $0) }
+            for evaluatedCount in 0 ... reading.count + 1 {
+                // zenzai.swift の getReplaceableConstraint 内 wordStart(completedAfter:) と同じ式
+                let starts = [
+                    index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
+                    Kana2Kanji.ZenzaiCache.userDictionaryWordStart(in: reading, completedAfter: evaluatedCount, userDictionary: learnedElements),
+                ]
+                let actual = starts.compactMap { $0 }.min()
+                let expected = Kana2Kanji.ZenzaiCache.userDictionaryWordStart(in: reading, completedAfter: evaluatedCount, userDictionary: combined)
+                XCTAssertEqual(actual, expected, "\(dictionary) \(learned) \(evaluatedCount)")
+            }
         }
     }
 
@@ -90,6 +140,59 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
 
     private static func element(_ word: String, _ ruby: String) -> DicdataElement {
         DicdataElement(word: word, ruby: ruby, cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: -5)
+    }
+
+    /// 読みの全ての接頭辞と、追加の問い合わせを合わせた問い合わせの集合
+    private static func queries(of rubies: [String], extra: [String]) -> Set<String> {
+        var queries: Set<String> = [""]
+        queries.formUnion(extra)
+        for ruby in rubies {
+            for count in 0 ... ruby.count {
+                queries.insert(String(ruby.prefix(count)))
+            }
+            queries.insert(ruby + "ア")
+        }
+        return queries
+    }
+
+    /// 索引の全ての検索が、全件走査と同じ結果を返すことを確かめる
+    private static func assertMatchesLinearScan(rubies: [String], queries: Set<String>, file: StaticString = #filePath, line: UInt = #line) {
+        let index = DynamicUserDictionaryIndex(rubies: rubies)
+        for query in queries {
+            XCTAssertEqual(index.exactMatchIndices(query), Self.indices(rubies) { $0 == query }, query, file: file, line: line)
+            XCTAssertEqual(index.prefixMatchIndices(query), Self.indices(rubies) { $0.hasPrefix(query) }, query, file: file, line: line)
+            XCTAssertEqual(
+                index.hasLongerReading(withPrefix: query),
+                rubies.contains { $0.count > query.count && $0.hasPrefix(query) },
+                query,
+                file: file,
+                line: line
+            )
+            XCTAssertEqual(
+                index.longestPrefixMatchCount(Array(query)),
+                Self.linearLongestPrefixMatchCount(rubies, Array(query)),
+                query,
+                file: file,
+                line: line
+            )
+            let reading = Array(query)
+            for evaluatedCount in 0 ... reading.count + 1 {
+                XCTAssertEqual(
+                    index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
+                    Self.linearWordStart(rubies, reading, evaluatedCount),
+                    "\(query) \(evaluatedCount)",
+                    file: file,
+                    line: line
+                )
+            }
+        }
+        let anyOf = Array(queries.sorted().prefix(4))
+        XCTAssertEqual(
+            index.prefixMatchIndices(anyOf: anyOf),
+            Self.indices(rubies) { ruby in anyOf.contains { ruby.hasPrefix($0) } },
+            file: file,
+            line: line
+        )
     }
 
     private static func indices(_ rubies: [String], where predicate: (String) -> Bool) -> [Int32] {
