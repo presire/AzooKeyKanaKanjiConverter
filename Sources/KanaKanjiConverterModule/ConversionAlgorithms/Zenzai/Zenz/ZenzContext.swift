@@ -314,6 +314,23 @@ public func loadGGMLBackends(from path: String? = nil) {
     #endif
 }
 
+/// CPU推論の一括行列積 (tiled) を有効または無効にする
+///
+/// 既定は無効
+/// CPUのグラフ計算が走っていない間だけ呼ぶ (計算中の切り替えは未定義)
+///
+/// - Parameter enabled: 有効にする場合はtrue
+/// - Returns: 切り替えた場合はtrue (CPUバックエンドが無い、またはtraitなしビルドではfalse)
+/// - Note: [Hazkey Community Patch]
+@discardableResult
+public func setGGMLCPUTiledMatmul(_ enabled: Bool) -> Bool {
+    #if Zenzai
+    return llama_cpu_set_tiled_matmul(enabled)
+    #else
+    return false
+    #endif
+}
+
 /// 列挙済みのデバイス一覧からZenzaiDeviceConfigを決める純粋な選択処理
 ///
 /// createDeviceConfigから切り出したテスト容易な関数であり、実llama.cppに触れない
