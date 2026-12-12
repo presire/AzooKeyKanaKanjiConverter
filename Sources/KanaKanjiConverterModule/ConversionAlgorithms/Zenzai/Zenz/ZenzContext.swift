@@ -331,6 +331,25 @@ public func setGGMLCPUTiledMatmul(_ enabled: Bool) -> Bool {
     #endif
 }
 
+/// GPU (Vulkan) がスリープしないよう一定間隔で叩く
+///
+/// 対象は1台だけで、別のデバイスを指定すると前の指定を解除する
+/// 環境変数GGML_VK_KEEPALIVEが正の値の場合は、そちらを優先して何も変えない
+///
+/// - Parameters:
+///   - device: 対象のデバイス名 (例: Vulkan1) 空文字列の場合は無効にする
+///   - seconds: 叩く間隔 (秒) 0の場合は無効にする
+/// - Returns: 設定した場合はtrue (Vulkanバックエンドが無い、環境変数が優先された、負の秒数、traitなしビルドではfalse)
+/// - Note: [Hazkey Community Patch]
+@discardableResult
+public func setGGMLVulkanKeepalive(device: String, seconds: Int32) -> Bool {
+    #if Zenzai
+    return llama_vulkan_set_keepalive(device, seconds)
+    #else
+    return false
+    #endif
+}
+
 /// 列挙済みのデバイス一覧からZenzaiDeviceConfigを決める純粋な選択処理
 ///
 /// createDeviceConfigから切り出したテスト容易な関数であり、実llama.cppに触れない
