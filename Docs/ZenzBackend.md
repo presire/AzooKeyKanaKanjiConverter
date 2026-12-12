@@ -29,6 +29,6 @@ Linux・Windows では既存のシステムライブラリを C ABI 経由で使
 <!-- [Hazkey Community Patch] -->
 この節は fork（`presire/AzooKeyKanaKanjiConverter` の `hazkey` ブランチ）だけの記述です。上の説明と手順は上流の構成で、hazkey ブランチでは次のように異なります。
 
-- **Linux:** C ABI（`CZenzBackend`）を使わず、`KanaKanjiConverterModule` から llama.cpp を直接呼び出します。hazkey が使う GGML デバイスの選択、Vulkan バックエンドの読み込み、CPU スレッドプール、モデルのメタデータによる jinen の判定、ロジットの再利用を、C ABI の関数テーブルが提供しないためです。`Package.swift` は Linux・Windows で `CZenzBackend` を宣言せず、`Zenzai` / `ZenzaiCPU` の trait のときだけ `llama.cpp` へ依存し、trait の有無に関わらず `HazkeyDirectLlama` を定義します。`NeuralRuntime.swift` は `HazkeyDirectLlama` が定義されているとき、トークン型の別名 `NeuralToken` だけをコンパイルします。llama.cpp のヘッダは hazkey-community が固定する版（`Sources/llama.cpp`）に合わせています。
+- **Linux:** C ABI（`CZenzBackend`）を使わず、`KanaKanjiConverterModule` から llama.cpp を直接呼び出します。hazkey が使う GGML デバイスの選択、Vulkan バックエンドの読み込み、CPU スレッドプール、モデルのメタデータによる jinen の判定、ロジットの再利用、CPU の tiled 行列積と Vulkan のスリープ防止の実行時の切替（`setGGMLCPUTiledMatmul(_:)`・`setGGMLVulkanKeepalive(device:seconds:)`）を、C ABI の関数テーブルが提供しないためです。`Package.swift` は Linux・Windows で `CZenzBackend` を宣言せず、`Zenzai` / `ZenzaiCPU` の trait のときだけ `llama.cpp` へ依存し、trait の有無に関わらず `HazkeyDirectLlama` を定義します。`NeuralRuntime.swift` は `HazkeyDirectLlama` が定義されているとき、トークン型の別名 `NeuralToken` だけをコンパイルします。llama.cpp のヘッダは hazkey-community が固定する版（`Sources/llama.cpp`）に合わせています。
 - **Windows:** マニフェストの分岐は Linux と同じですが、ビルドと動作は確認していません。
 - **macOS・iOS・tvOS・visionOS:** マニフェストは上流のままですが、hazkey ブランチの推論コードは llama.cpp を直接呼ぶため、`Zenzai` / `ZenzaiCPU` の trait は非対応です。上の手順は上流の構成での手順です。
