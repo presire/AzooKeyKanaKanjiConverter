@@ -1255,6 +1255,8 @@ final class ZenzContext {
     ///
     /// GPU層数が0より大きいときだけKQVのオフロードを有効にする
     ///
+    /// GPUで推論するときは、CPUのスレッド数を1にする
+    ///
     /// 再帰型モデルはフラッシュアテンションを使わず、5本のシーケンスを確保する
     ///
     /// - Parameters:
@@ -1262,7 +1264,13 @@ final class ZenzContext {
     ///   - recurrent: 再帰型モデル (Nagamochi) のコンテキストかどうか
     /// - Returns: コンテキスト設定
     private static func ctx_params(deviceConfig: ZenzaiDeviceConfig, recurrent: Bool = false) -> llama_context_params {
-        let n_threads = self.inferenceThreadCount
+        var n_threads = self.inferenceThreadCount
+        #if Zenzai
+        // [Hazkey Community Patch] 複数スレッドでは、待機中のスレッドが空回りしてCPUを浪費する
+        if deviceConfig.gpuLayers > 0 {
+            n_threads = 1
+        }
+        #endif
         debug("Using \(n_threads) threads")
         var ctx_params = llama_context_default_params()
         ctx_params.n_ctx = 512
