@@ -104,4 +104,13 @@ package func llama_token_to_piece(_: llama_vocab, _: llama_token, _: UnsafeMutab
 
 package func llama_decode(_: llama_context, _: llama_batch) -> Int { unimplemented() }
 package func llama_get_logits(_: llama_context) -> UnsafeMutablePointer<Float>? { unimplemented() }
+/// 最後にdecodeしたバッチの指定位置のロジット行を返す (実llama.cppの同名関数に対応するモック)
+///
+/// - Note: [Hazkey Community Patch]
+package func llama_get_logits_ith(_: llama_context, _: Int32) -> UnsafeMutablePointer<Float>? { unimplemented() }
+package func llama_synchronize(_: llama_context) {}
+/// トークンが制御トークンかどうかを返す (実llama.cppの同名関数に対応するモック)
+///
+/// - Note: [Hazkey Community Patch]
+package func llama_vocab_is_control(_: llama_vocab, _: llama_token) -> Bool { unimplemented() }
 #endif

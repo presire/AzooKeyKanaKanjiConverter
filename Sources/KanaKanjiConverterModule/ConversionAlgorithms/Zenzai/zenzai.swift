@@ -407,8 +407,9 @@ extension Kana2Kanji {
         personalizationMode: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         dicdataStoreState: DicdataStoreState,
-        wordProtection: ZenzaiWordProtection = ZenzaiWordProtection()
-    ) -> (result: LatticeNode, lattice: Lattice, cache: ZenzaiCache) {
+        wordProtection: ZenzaiWordProtection = ZenzaiWordProtection(),
+        freeGeneration: Bool = false
+    ) -> (result: LatticeNode, lattice: Lattice, cache: ZenzaiCache, freeGeneration: HazkeyFreeGenerationResult?) {
         // [Hazkey Community Patch]
         // 任意のCPU遅延期限 (HAZKEY_ZENZAI_DEADLINE_MS) の監視窓を開く
         ZenzInferencePerf.shared.beginDeadlineWindow()
@@ -418,6 +419,80 @@ extension Kana2Kanji {
         let latticeInputData = Self.zenzaiLatticeInputData(for: inputData)
         let zenzInputCursorPosition = Self.zenzaiInputCursorPosition(for: inputData)
         let inputStyle = inputData.input.last?.inputStyle ?? .direct
+        // [Hazkey Community Patch] 自由生成の可否を要求開始時に確定する (推論期限ありはOFFと同じ経路)
+        let freeGenerationSkipReason: HazkeyFreeGenerationResult.SkipReason? = if !freeGeneration {
+            nil
+        } else if !isJinen {
+            .unsupportedModel
+        } else if ZenzInferencePerf.shared.deadlineNanoseconds != nil {
+            .deadlineConfigured
+        } else {
+            nil
+        }
+        let freeGenerationCollector: HazkeyArgmaxCollector? = freeGeneration && freeGenerationSkipReason == nil
+            ? HazkeyArgmaxCollector()
+            : nil
+
+        // [Hazkey Community Patch]
+        /// 集めた証明で自由生成を実行する
+        ///
+        /// - Parameters:
+        ///   - bestCandidateText: ドラフトに渡す最良候補 (候補尽きは空)
+        ///   - trigger: 通常評価の終了理由
+        /// - Returns: 自由生成の結果 (未要求時はnil)
+        func hazkeyRunFreeGeneration(bestCandidateText: String, trigger: HazkeyFreeGenerationResult.Trigger) -> HazkeyFreeGenerationResult? {
+            guard freeGeneration else {
+                return nil
+            }
+            if let freeGenerationSkipReason {
+                return HazkeyFreeGenerationResult.skipped(freeGenerationSkipReason)
+            }
+            guard let collector = freeGenerationCollector else {
+                return nil
+            }
+            if collector.isNonFinite {
+                var result = HazkeyFreeGenerationResult.skipped(.nonFinite)
+                result.collectedProof = collector.evaluationCount > 0
+                result.trigger = trigger
+                return result
+            }
+            // 最良候補の全トークンが最大と一致するなら生成しない (EOSは未確認)
+            if trigger == .satisfied, !collector.isNoProof,
+               let lastProof = collector.lastProof, lastProof.coversCandidate {
+                var result = HazkeyFreeGenerationResult.skipped(.coveredWithoutEOS)
+                result.collectedProof = true
+                result.trigger = trigger
+                return result
+            }
+            let proof = collector.isNoProof ? nil : collector.mergedProof
+            var result = zenz.hazkeyFreeGenerate(
+                convertTarget: inputData.convertTarget,
+                convertTargetCursorPosition: zenzInputCursorPosition,
+                versionDependentConfig: versionDependentConfig,
+                proof: proof,
+                draftText: bestCandidateText
+            )
+            result.collectedProof = collector.evaluationCount > 0
+            result.trigger = trigger
+            return result
+        }
+
+        // [Hazkey Community Patch]
+        /// 自由生成を実行しなかった結果を作る
+        ///
+        /// - Parameter reason: 未実行の理由
+        /// - Returns: 未実行の結果 (未要求時はnil)
+        func hazkeySkippedFreeGeneration(_ reason: HazkeyFreeGenerationResult.SkipReason) -> HazkeyFreeGenerationResult? {
+            guard freeGeneration else {
+                return nil
+            }
+            if let freeGenerationSkipReason {
+                return HazkeyFreeGenerationResult.skipped(freeGenerationSkipReason)
+            }
+            var result = HazkeyFreeGenerationResult.skipped(reason)
+            result.collectedProof = (freeGenerationCollector?.evaluationCount ?? 0) > 0
+            return result
+        }
         // [Hazkey Community Patch]
         // 保護する学習語が前回と異なる場合は、前回の制約を引き継がない
         let zenzaiCache = zenzaiCache?.adoptingWordProtection(wordProtection)
@@ -482,7 +557,8 @@ extension Kana2Kanji {
             return (
                 eosNode,
                 lattice,
-                protectedNextCache
+                protectedNextCache,
+                hazkeyRunFreeGeneration(bestCandidateText: cached.satisfyingCandidate.text, trigger: .resolvedCache)
             )
         }
         debug("initial constraint", constraint)
@@ -639,7 +715,11 @@ extension Kana2Kanji {
                     makeCache(
                         constraint: PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen),
                         satisfyingCandidate: nil
-                    )
+                    ),
+                    // [Hazkey Community Patch] 評価後に候補が尽きたら自由生成し、評価前から無ければ見送る
+                    draftIteration > 1
+                        ? hazkeyRunFreeGeneration(bestCandidateText: "", trigger: .candidatesExhausted)
+                        : hazkeySkippedFreeGeneration(.noCandidates)
                 )
             }
 
@@ -651,14 +731,23 @@ extension Kana2Kanji {
                 if inferenceLimit == 0 {
                     debug("inference limit! \(candidate.text) is used for excuse")
                     // When inference occurs more than maximum times, then just return result at this point
-                    return (eosNode, lattice, makeCache(constraint: constraint, satisfyingCandidate: candidate))
+                    // [Hazkey Community Patch] 推論上限時も期限内なら自由生成する
+                    let freeGenerationResult: HazkeyFreeGenerationResult?
+                    if !freeGeneration {
+                        freeGenerationResult = nil
+                    } else if ZenzInferencePerf.shared.deadlineExpired() {
+                        freeGenerationResult = hazkeySkippedFreeGeneration(.deadlineExpired)
+                    } else {
+                        freeGenerationResult = hazkeyRunFreeGeneration(bestCandidateText: candidate.text, trigger: .inferenceLimit)
+                    }
+                    return (eosNode, lattice, makeCache(constraint: constraint, satisfyingCandidate: candidate), freeGenerationResult)
                 }
                 // [Hazkey Community Patch]
                 // 任意のCPU遅延期限 (HAZKEY_ZENZAI_DEADLINE_MS) が切れたら非ニューラル候補へフォールバックする
                 // 直前のinferenceLimit==0分岐と同じ早期復帰の形を取る
                 if ZenzInferencePerf.shared.deadlineExpired() {
                     debug("HAZKEY_ZENZAI_DEADLINE_MS exceeded! \(candidate.text) is used for excuse")
-                    return (eosNode, lattice, makeCache(constraint: constraint, satisfyingCandidate: candidate))
+                    return (eosNode, lattice, makeCache(constraint: constraint, satisfyingCandidate: candidate), hazkeySkippedFreeGeneration(.deadlineExpired))
                 }
                 if defersEvaluationForPendingInput {
                     // ローマ字表で未確定のsuffixは、次のキーでかなへ置換される。
@@ -676,7 +765,8 @@ extension Kana2Kanji {
                             constraint: constraint,
                             satisfyingCandidate: evaluatedCandidate,
                             evaluatedSatisfyingCandidate: evaluatedCandidate
-                        )
+                        ),
+                        hazkeySkippedFreeGeneration(.pendingInput)
                     )
                 }
                 let reviewResult = zenz.candidateEvaluate(
@@ -689,7 +779,8 @@ extension Kana2Kanji {
                     versionDependentConfig: versionDependentConfig,
                     memoizationCache: zenzaiMemoizationCache,
                     wordProtection: wordProtection,
-                    previousEvaluationPrompt: &previousEvaluationPrompt
+                    previousEvaluationPrompt: &previousEvaluationPrompt,
+                    argmaxCollector: freeGenerationCollector
                 )
                 inferenceLimit -= 1
                 ZenzInferencePerf.shared.count { $0.evaluationCount += 1 }
@@ -702,7 +793,7 @@ extension Kana2Kanji {
                     wordProtection: wordProtection
                 )
                 switch nextAction {
-                case .return(let constraint, let alternativeConstraints, let satisfied):
+                case .return(let constraint, let alternativeConstraints, let kind):
                     if requestRichCandidates {
                         // alternativeConstraintsに従い、insertedCandidatesにデータを追加する
                         for alternativeConstraint in alternativeConstraints.reversed() where alternativeConstraint.probabilityRatio > 0.25 {
@@ -751,7 +842,8 @@ extension Kana2Kanji {
                             }
                         }
                     }
-                    if satisfied {
+                    switch kind {
+                    case .satisfied:
                         if let resolvedConversionCacheKey,
                            insertedCandidates.allSatisfy({
                                $0.1.data.allSatisfy {
@@ -786,10 +878,25 @@ extension Kana2Kanji {
                                 constraint: constraint,
                                 satisfyingCandidate: candidate,
                                 evaluatedSatisfyingCandidate: candidate
-                            )
+                            ),
+                            hazkeyRunFreeGeneration(bestCandidateText: candidate.text, trigger: .satisfied)
                         )
-                    } else {
-                        return (eosNode, lattice, makeCache(constraint: constraint, satisfyingCandidate: nil))
+                    case .sameConstraint:
+                        // [Hazkey Community Patch] 同じ制約の打ち切りでも自由生成する
+                        return (
+                            eosNode,
+                            lattice,
+                            makeCache(constraint: constraint, satisfyingCandidate: nil),
+                            hazkeyRunFreeGeneration(bestCandidateText: candidate.text, trigger: .sameConstraint)
+                        )
+                    case .evaluationError:
+                        // [Hazkey Community Patch] 評価失敗時は自由生成しない
+                        return (
+                            eosNode,
+                            lattice,
+                            makeCache(constraint: constraint, satisfyingCandidate: nil),
+                            hazkeySkippedFreeGeneration(.evaluationError)
+                        )
                     }
                 case .continue:
                     ZenzInferencePerf.shared.count { $0.redraftCount += 1 }
@@ -807,10 +914,31 @@ extension Kana2Kanji {
         }
     }
 
+    // [Hazkey Community Patch]
+    /// reviewが返す次の操作
     private enum NextAction {
-        case `return`(constraint: PrefixConstraint, alternativeConstraints: [CandidateEvaluationResult.AlternativeConstraint], satisfied: Bool)
+        /// 探索を終えて結果を返す
+        ///
+        /// - Parameters:
+        ///   - constraint: キャッシュに記録する制約
+        ///   - alternativeConstraints: rich候補用の代替制約
+        ///   - kind: 終了理由
+        case `return`(constraint: PrefixConstraint, alternativeConstraints: [CandidateEvaluationResult.AlternativeConstraint], kind: ReturnKind)
+        /// 制約を更新してやり直す
         case `continue`
+        /// 別の候補を評価し直す
         case `retry`(candidateIndex: Int)
+    }
+
+    // [Hazkey Community Patch]
+    /// 探索の終了理由 (自由生成の要否を分けるため評価失敗と同一制約打ち切りを区別する)
+    private enum ReturnKind {
+        /// 制約を満たす候補を採用
+        case satisfied
+        /// 評価に失敗
+        case evaluationError
+        /// 同じ制約が繰り返され打ち切り
+        case sameConstraint
     }
 
     static func zenzaiLatticeInputData(for inputData: ComposingText) -> ComposingText {
@@ -874,11 +1002,11 @@ extension Kana2Kanji {
         case .error:
             // 何らかのエラーが発生
             debug("error")
-            return .return(constraint: constraint, alternativeConstraints: [], satisfied: false)
+            return .return(constraint: constraint, alternativeConstraints: [], kind: .evaluationError)
         case .pass(let score, let alternativeConstraints):
             // 合格
             debug("passed:", score)
-            return .return(constraint: constraint, alternativeConstraints: alternativeConstraints, satisfied: true)
+            return .return(constraint: constraint, alternativeConstraints: alternativeConstraints, kind: .satisfied)
         case .fixRequired(let prefixConstraint):
             let newConstraint = Self.normalizedZenzConstraint(
                 prefixConstraint,
@@ -908,7 +1036,7 @@ extension Kana2Kanji {
                     return .return(
                         constraint: PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen),
                         alternativeConstraints: [],
-                        satisfied: false
+                        kind: .sameConstraint
                     )
                 }
             }
@@ -958,7 +1086,7 @@ extension Kana2Kanji {
                     return .return(
                         constraint: PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen),
                         alternativeConstraints: [],
-                        satisfied: false
+                        kind: .sameConstraint
                     )
                 }
             }

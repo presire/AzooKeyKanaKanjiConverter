@@ -211,7 +211,8 @@ package final class Zenz {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache,
         wordProtection: Kana2Kanji.ZenzaiWordProtection = Kana2Kanji.ZenzaiWordProtection(),
-        previousEvaluationPrompt: inout String?
+        previousEvaluationPrompt: inout String?,
+        argmaxCollector: HazkeyArgmaxCollector? = nil
     ) -> CandidateEvaluationResult {
         self.inferenceLock.withLock {
             guard let zenzContext else {
@@ -229,10 +230,117 @@ package final class Zenz {
                     versionDependentConfig: versionDependentConfig,
                     memoizationCache: memoizationCache,
                     wordProtection: wordProtection,
-                    previousEvaluationPrompt: &previousEvaluationPrompt
+                    previousEvaluationPrompt: &previousEvaluationPrompt,
+                    argmaxCollector: argmaxCollector
                 )
             }
             return .error
+        }
+    }
+
+    /// 候補評価と同じプロンプトで自由生成し、EOSで止まったときだけ文字列を返す
+    ///
+    /// - Parameters:
+    ///   - convertTarget: 変換する読み
+    ///   - convertTargetCursorPosition: 変換する位置 (省略時は全体)
+    ///   - versionDependentConfig: モデルのバージョン別の条件
+    ///   - proof: 候補評価で得たHazkeyArgmaxProof (プロンプトが一致しないときは使わず、draftTextを下書きにする)
+    ///   - draftText: 下書きに使う候補の表記
+    /// - Returns: 自由生成の結果
+    /// - Note: [Hazkey Community Patch]
+    func hazkeyFreeGenerate(
+        convertTarget: String,
+        convertTargetCursorPosition: Int? = nil,
+        versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
+        proof: HazkeyArgmaxProof?,
+        draftText: String
+    ) -> HazkeyFreeGenerationResult {
+        self.inferenceLock.withLock {
+            guard let zenzContext else {
+                return .skipped(.contextCreationFailed)
+            }
+            guard self.isJinenModel else {
+                return .skipped(.unsupportedModel)
+            }
+            guard ZenzInferencePerf.shared.deadlineNanoseconds == nil else {
+                return .skipped(.deadlineConfigured)
+            }
+            guard !ZenzInferencePerf.shared.deadlineExpired() else {
+                return .skipped(.deadlineExpired)
+            }
+            let effectiveConfig = ZenzCandidateEvaluator.jinenEvaluationMode(versionDependentConfig)
+            let prompt = ZenzPromptBuilder.candidateEvaluationPrompt(
+                input: convertTarget.toKatakana(),
+                inputCursorPosition: convertTargetCursorPosition,
+                userDictionaryPrompt: "",
+                versionDependentConfig: effectiveConfig,
+                alwaysEmitContextTag: true
+            )
+            let promptTokens = zenzContext.encodeEvaluationPrompt(
+                prompt,
+                memoizationCache: ZenzaiMemoizationCache()
+            )
+            let matchingProof = proof.flatMap {
+                (candidate: HazkeyArgmaxProof) -> HazkeyArgmaxProof? in
+                candidate.promptTokens == promptTokens ? candidate : nil
+            }
+            let draftTokens = matchingProof == nil
+                ? zenzContext.encode(draftText, addBOS: false, addEOS: false)
+                : []
+            let result = zenzContext.hazkeyFreeGenerate(
+                promptTokens: promptTokens,
+                proof: matchingProof,
+                draftTokens: draftTokens,
+                maxNewTokens: convertTarget.count + 8
+            )
+            return result
+        }
+    }
+
+    /// 自由生成専用コンテキストを先に作り、短い読みのプロンプトを1回decodeしておく
+    ///
+    /// - Parameter versionDependentConfig: モデルのバージョン別の条件
+    /// - Returns: decodeできたときはtrue
+    /// - Note: [Hazkey Community Patch]
+    func hazkeyWarmUpFreeGeneration(
+        versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode
+    ) -> Bool {
+        self.inferenceLock.withLock {
+            guard let zenzContext,
+                  self.isJinenModel,
+                  ZenzInferencePerf.shared.deadlineNanoseconds == nil else {
+                return false
+            }
+            let prompt = ZenzPromptBuilder.candidateEvaluationPrompt(
+                input: "ア",
+                userDictionaryPrompt: "",
+                versionDependentConfig: ZenzCandidateEvaluator.jinenEvaluationMode(versionDependentConfig),
+                alwaysEmitContextTag: true
+            )
+            let promptTokens = zenzContext.encodeEvaluationPrompt(
+                prompt,
+                memoizationCache: ZenzaiMemoizationCache()
+            )
+            return zenzContext.hazkeyWarmUpFreeGeneration(promptTokens: promptTokens)
+        }
+    }
+
+    /// 自由生成専用コンテキストを解放する
+    ///
+    /// - Returns: 解放したときはtrue
+    /// - Note: [Hazkey Community Patch]
+    func hazkeyReleaseFreeGenerationContext() -> Bool {
+        self.inferenceLock.withLock {
+            self.zenzContext?.hazkeyReleaseFreeGenerationContext() ?? false
+        }
+    }
+
+    /// 自由生成専用コンテキストを持っているか
+    ///
+    /// - Note: [Hazkey Community Patch]
+    var hazkeyHasFreeGenerationContext: Bool {
+        self.inferenceLock.withLock {
+            self.zenzContext?.hasFreeGenerationContext ?? false
         }
     }
 

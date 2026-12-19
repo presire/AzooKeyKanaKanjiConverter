@@ -281,9 +281,10 @@ public struct ConvertRequestOptions: Sendable {
         ///    - versionDependentMode: specify zenz model version and its configuration.
         ///    - deviceConfig: GGMLバックエンドデバイスの構成 (GPUへオフロードする層数とデバイス選択)
         ///    - correctionHistoryDirectory: 訂正履歴の保存先 (再帰型モデルのときだけ使う。nilなら訂正履歴を使わない)
+        ///    - hazkeyFreeGeneration: Jinenの自由生成を行うか (Jinenかつ推論期限なしのみ有効)
         ///
         /// - Note: [Hazkey Community Patch] Linuxは再帰型モデルもこの経路で読むため、訂正履歴の保存先を受け取る
-        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), deviceConfig: DeviceConfig = DeviceConfig(), correctionHistoryDirectory: URL? = nil) -> Self {
+        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), deviceConfig: DeviceConfig = DeviceConfig(), correctionHistoryDirectory: URL? = nil, hazkeyFreeGeneration: Bool = false) -> Self {
             ZenzaiMode(
                 enabled: true,
                 weightURL: weight,
@@ -292,7 +293,8 @@ public struct ConvertRequestOptions: Sendable {
                 personalizationMode: personalizationMode,
                 versionDependentMode: versionDependentMode,
                 deviceConfig: deviceConfig,
-                correctionHistoryDirectory: correctionHistoryDirectory
+                correctionHistoryDirectory: correctionHistoryDirectory,
+                hazkeyFreeGeneration: hazkeyFreeGeneration
             )
         }
         /// Opt in to Nagamochi on Apple silicon macOS. The app supplies a trusted,
@@ -332,6 +334,9 @@ public struct ConvertRequestOptions: Sendable {
         var deviceConfig: DeviceConfig
         var backend: ZenzaiBackend = .zenz
         var correctionHistoryDirectory: URL?
+        // [Hazkey Community Patch]
+        /// Jinenの自由生成を行うか (Jinenかつ推論期限なしのみ有効)
+        public var hazkeyFreeGeneration: Bool = false
 
         // [Hazkey Community Patch]
         /// Zenzaiの評価で、ユーザ辞書の語と同じく保護する学習語 (読みはカタカナ、表記はラティスの語と同じもの)
