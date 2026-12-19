@@ -483,6 +483,8 @@ public final class KanaKanjiConverter {
             self.zenzStatus = "load \(modelURL.absoluteString)"
             return model
         } else {
+            // [Hazkey Community Patch] 再読込前に専用コンテキストだけ解放しGPUメモリを空ける (失敗時も通常コンテキストは残る)
+            _ = self.zenz?.hazkeyReleaseFreeGenerationContext()
             do {
                 self.zenz = try Zenz.shared(resourceURL: modelURL, deviceConfig: deviceConfig, backend: backend)
                 self.purgeZenzaiMemoizationCache()
@@ -498,6 +500,41 @@ public final class KanaKanjiConverter {
                 return nil
             }
         }
+    }
+
+    // [Hazkey Community Patch]
+    /// 自由生成専用コンテキストだけを解放する
+    ///
+    /// 通常のコンテキスト・モデル・CPUスレッドプールは残す
+    ///
+    /// - Returns: 解放したらtrue
+    public func hazkeyReleaseFreeGenerationContext() -> Bool {
+        self.zenz?.hazkeyReleaseFreeGenerationContext() ?? false
+    }
+
+    // [Hazkey Community Patch]
+    /// 自由生成専用コンテキストを先に作っておく (起動時・設定適用時のウォームアップ用)
+    ///
+    /// 自由生成が有効なJinenのモデルだけが対象
+    ///
+    /// - Parameter options: 自由生成を有効にした変換の設定
+    /// - Returns: 専用コンテキストでdecodeできたときはtrue
+    public func hazkeyWarmUpFreeGeneration(options: ConvertRequestOptions) -> Bool {
+        let mode = options.zenzaiMode
+        guard mode.enabled, mode.hazkeyFreeGeneration,
+              let zenz = self.getModel(modelURL: mode.weightURL, deviceConfig: mode.deviceConfig, backend: mode.backend) else {
+            return false
+        }
+        return zenz.hazkeyWarmUpFreeGeneration(versionDependentConfig: mode.versionDependentMode)
+    }
+
+    // [Hazkey Community Patch]
+    /// 自由生成専用コンテキストを持つZenzのデバイス名 (無ければnil)
+    public var hazkeyFreeGenerationContextDeviceName: String? {
+        guard let zenz = self.zenz, zenz.hazkeyHasFreeGenerationContext else {
+            return nil
+        }
+        return zenz.deviceConfig.deviceName
     }
 
     package func predictNextInputText(
@@ -1632,8 +1669,8 @@ public final class KanaKanjiConverter {
     ///   - N_best: 計算途中で保存する候補数。実際に得られる候補数とは異なる。
     ///   - conversionTarget: ラティス構築とセッション状態の保存に使う変換対象
     /// - Returns:
-    ///   結果のラティスノードと、計算済みノードの全体
-    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, useCorrectionHistory: Bool, conversionTarget: ComposingText) -> (result: LatticeNode, lattice: Lattice)? {
+    ///   結果のラティスノード、計算済みノード全体、自由生成の結果 (未要求時はnil)
+    private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, useCorrectionHistory: Bool, conversionTarget: ComposingText) -> (result: LatticeNode, lattice: Lattice, hazkeyFreeGeneration: HazkeyFreeGenerationResult?)? {
         // [Hazkey Community Patch]
         // カーソル位置0では変換対象が空になるため全文の入力があっても何もしない
         if conversionTarget.convertTarget.isEmpty {
@@ -1658,7 +1695,7 @@ public final class KanaKanjiConverter {
                 self.nagamochiMemoizedCheckpointID = checkpointID
             }
             let session = self.currentSessionState
-            let (result, nodes, cache) = self.converter.all_zenzai(
+            let (result, nodes, cache, hazkeyFreeGeneration) = self.converter.all_zenzai(
                 inputData,
                 zenz: model,
                 zenzaiCache: session.nagamochiCheckpointID == checkpointID ? session.zenzaiCache : session.zenzaiCache?.forDifferentHistory(),
@@ -1668,7 +1705,8 @@ public final class KanaKanjiConverter {
                 personalizationMode: self.getZenzaiPersonalization(mode: zenzaiMode.personalizationMode),
                 versionDependentConfig: zenzaiMode.versionDependentMode,
                 dicdataStoreState: self.dicdataStoreState,
-                wordProtection: Kana2Kanji.ZenzaiWordProtection(learnedWords: zenzaiMode.protectedLearnedWords)
+                wordProtection: Kana2Kanji.ZenzaiWordProtection(learnedWords: zenzaiMode.protectedLearnedWords),
+                freeGeneration: zenzaiMode.hazkeyFreeGeneration
             )
             self.updateCurrentSessionState {
                 // [Hazkey Community Patch]
@@ -1678,7 +1716,7 @@ public final class KanaKanjiConverter {
                 $0.zenzaiCache = cache
                 $0.nagamochiCheckpointID = checkpointID
             }
-            return (result, nodes)
+            return (result, nodes, hazkeyFreeGeneration)
         }
 
         // [Hazkey Community Patch]
@@ -1698,7 +1736,7 @@ public final class KanaKanjiConverter {
                 // 破棄したZenzai由来ラティスに属する確定状態は再利用しない
                 $0.completedData = nil
             }
-            return result
+            return (result.result, result.lattice, nil)
         }
 
         guard let previousInputData = self.currentSessionState.previousInputData else {
@@ -1713,7 +1751,7 @@ public final class KanaKanjiConverter {
                 $0.previousInputData = conversionTarget
                 $0.latticeIsFromZenzai = false
             }
-            return result
+            return (result.result, result.lattice, nil)
         }
 
         debug("\(#function): before \(previousInputData) after \(conversionTarget)")
@@ -1725,7 +1763,7 @@ public final class KanaKanjiConverter {
                 $0.previousInputData = conversionTarget
                 $0.latticeIsFromZenzai = false
             }
-            return result
+            return (result.result, result.lattice, nil)
         }
 
         // 文節確定の後の場合
@@ -1737,7 +1775,7 @@ public final class KanaKanjiConverter {
                 $0.latticeIsFromZenzai = false
                 $0.completedData = nil
             }
-            return result
+            return (result.result, result.lattice, nil)
         }
 
         // TODO: 元々はsuffixになっていないが、文節確定の後であるケースで、確定された文節を考慮できるようにする
@@ -1759,7 +1797,7 @@ public final class KanaKanjiConverter {
             $0.latticeIsFromZenzai = false
         }
 
-        return result
+        return (result.result, result.lattice, nil)
     }
 
     public func getAppropriateActions(_ candidate: Candidate) -> [CompleteAction] {
@@ -1803,7 +1841,14 @@ public final class KanaKanjiConverter {
                                                  conversionTarget: conversionTarget) else {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
-        return self.processResult(inputData: conversionTarget, result: result, options: options)
+        var conversionResult = self.processResult(
+            inputData: conversionTarget,
+            result: (result: result.result, lattice: result.lattice),
+            options: options
+        )
+        // [Hazkey Community Patch] 自由生成の結果はキャッシュに入れずこの応答だけに載せる
+        conversionResult.hazkeyFreeGeneration = result.hazkeyFreeGeneration
+        return conversionResult
     }
 
     private func isClassicTypoCorrectionEnabled(_ options: ConvertRequestOptions) -> Bool {

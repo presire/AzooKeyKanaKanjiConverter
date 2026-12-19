@@ -1107,6 +1107,14 @@ final class ZenzContext {
     private let sharedModel: SharedZenzModel
     private var context: OpaquePointer
     private var batch: llama_batch
+    /// [Hazkey Community Patch] 通常の評価とKVキャッシュを分ける自由生成専用のコンテキスト
+    private var freeGenerationContext: OpaquePointer?
+    /// [Hazkey Community Patch] 自由生成専用コンテキストのバッチ
+    private var freeGenerationBatch: llama_batch?
+    /// [Hazkey Community Patch] 専用コンテキストの作成に失敗したか (解放しても解除せず再試行しない)
+    private var freeGenerationContextCreationFailed = false
+    /// [Hazkey Community Patch] 専用コンテキストのKVに読み込ませたトークン列
+    private var freeGenerationKVTokens: [llama_token] = []
     private var prevInputBySeq: [llama_seq_id: [llama_token]] = [:]
     /// [Hazkey Community Patch] A7: 直前のリッチ評価のロジット行 (評価用シーケンスのみ)
     private let richLogitsRows: RichLogitsRowStore
@@ -1176,6 +1184,14 @@ final class ZenzContext {
     }
 
     deinit {
+        // [Hazkey Community Patch] 自由生成専用コンテキストは通常のコンテキストとスレッドプールより先に解放する
+        if let freeGenerationContext {
+            Self.detachCPUThreadPool(self.cpuThreadPool, from: freeGenerationContext)
+            if let freeGenerationBatch {
+                llama_batch_free(freeGenerationBatch)
+            }
+            llama_free(freeGenerationContext)
+        }
         Self.detachCPUThreadPool(self.cpuThreadPool, from: self.context)
         llama_batch_free(self.batch)
         llama_free(context)
@@ -2222,6 +2238,742 @@ final class ZenzContext {
             let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: result, count: Int(nTokens))
             return Array(bufferPointer)
         }
+    }
+
+    // MARK: 自由生成
+
+    /// 自由生成の時間予算 (ナノ秒)
+    private static let freeGenerationTimeBudgetNanoseconds: UInt64 = 40_000_000
+
+    /// 自由生成専用コンテキストを持っているか
+    ///
+    /// - Note: [Hazkey Community Patch]
+    var hasFreeGenerationContext: Bool {
+        self.freeGenerationContext != nil
+    }
+
+    /// 自由生成専用コンテキストを解放する
+    ///
+    /// - Returns: 解放したときはtrue
+    /// - Note: [Hazkey Community Patch]
+    func hazkeyReleaseFreeGenerationContext() -> Bool {
+        guard let context = self.freeGenerationContext else {
+            return false
+        }
+        Self.detachCPUThreadPool(self.cpuThreadPool, from: context)
+        if let batch = self.freeGenerationBatch {
+            llama_batch_free(batch)
+        }
+        llama_free(context)
+        self.freeGenerationContext = nil
+        self.freeGenerationBatch = nil
+        self.freeGenerationKVTokens.removeAll()
+        return true
+    }
+
+    /// 自由生成専用コンテキストを作り、プロンプトを1回decodeしておく
+    ///
+    /// GPUでは新しいコンテキストの最初のdecodeが遅く、最初の自由生成が時間予算を超えるため、先に済ませる
+    ///
+    /// - Parameter promptTokens: decodeするプロンプトのトークン列
+    /// - Returns: decodeできたときはtrue
+    /// - Note: [Hazkey Community Patch]
+    func hazkeyWarmUpFreeGeneration(promptTokens: [llama_token]) -> Bool {
+        guard !promptTokens.isEmpty, promptTokens.count <= Int(self.n_len) else {
+            return false
+        }
+        let preparation = self.prepareFreeGenerationContext()
+        guard let context = preparation.context, var batch = preparation.batch else {
+            return false
+        }
+        return self.decodeFreeGenerationBundle(
+            tokens: promptTokens,
+            firstLogitsRow: promptTokens.count - 1,
+            context: context,
+            batch: &batch
+        )
+    }
+
+    /// 自由生成専用コンテキストの用意結果
+    private struct FreeGenerationPreparation {
+        /// 専用コンテキスト (用意できないときはnil)
+        var context: OpaquePointer?
+        /// 専用バッチ (用意できないときはnil)
+        var batch: llama_batch?
+        /// この呼び出しで作成を試みたか
+        var attemptedContextCreation: Bool
+        /// この呼び出しで作成したか
+        var createdContext: Bool
+    }
+
+    /// 必要なら自由生成専用コンテキストを作成する
+    ///
+    /// - Returns: 専用コンテキストとバッチの用意結果
+    /// - Note: [Hazkey Community Patch]
+    private func prepareFreeGenerationContext() -> FreeGenerationPreparation {
+        if let context = self.freeGenerationContext, let batch = self.freeGenerationBatch {
+            return FreeGenerationPreparation(
+                context: context,
+                batch: batch,
+                attemptedContextCreation: false,
+                createdContext: false
+            )
+        }
+        if self.freeGenerationContextCreationFailed {
+            return FreeGenerationPreparation(
+                context: nil,
+                batch: nil,
+                attemptedContextCreation: false,
+                createdContext: false
+            )
+        }
+        var params = Self.ctx_params(
+            deviceConfig: self.currentDeviceConfig,
+            recurrent: self.sharedModel.isRecurrent
+        )
+        #if ZenzaiCPU
+        params.offload_kqv = false
+        #endif
+        guard let context = llama_init_from_model(self.sharedModel.model, params) else {
+            self.freeGenerationContextCreationFailed = true
+            NSLog("ZenzContext could not create the free generation context; free generation stays off for this context (no retry)")
+            return FreeGenerationPreparation(
+                context: nil,
+                batch: nil,
+                attemptedContextCreation: true,
+                createdContext: false
+            )
+        }
+        Self.attachCPUThreadPool(
+            self.cpuThreadPool,
+            poolThreadCount: self.cpuThreadPoolThreadCount,
+            contextThreadCount: params.n_threads,
+            to: context
+        )
+        let batch = llama_batch_init(512, 0, 1)
+        guard Self.isUsableFreeGenerationBatch(batch, capacity: 512) else {
+            llama_batch_free(batch)
+            Self.detachCPUThreadPool(self.cpuThreadPool, from: context)
+            llama_free(context)
+            self.freeGenerationContextCreationFailed = true
+            NSLog("ZenzContext could not create the free generation context; free generation stays off for this context (no retry)")
+            return FreeGenerationPreparation(
+                context: nil,
+                batch: nil,
+                attemptedContextCreation: true,
+                createdContext: false
+            )
+        }
+        self.freeGenerationContext = context
+        self.freeGenerationBatch = batch
+        self.freeGenerationKVTokens.removeAll()
+        return FreeGenerationPreparation(
+            context: context,
+            batch: batch,
+            attemptedContextCreation: true,
+            createdContext: true
+        )
+    }
+
+    /// 専用バッチの領域がすべて確保できたか確かめる
+    ///
+    /// - Parameters:
+    ///   - batch: llama_batch_initで作ったバッチ
+    ///   - capacity: 確保したトークン数
+    /// - Returns: すべての領域があるときはtrue
+    /// - Note: [Hazkey Community Patch]
+    private static func isUsableFreeGenerationBatch(_ batch: llama_batch, capacity: Int) -> Bool {
+        #if Zenzai || ZenzaiCPU
+        guard batch.token != nil,
+              batch.pos != nil,
+              batch.n_seq_id != nil,
+              batch.logits != nil,
+              let seqIDs = batch.seq_id else {
+            return false
+        }
+        for index in 0 ..< capacity where seqIDs[index] == nil {
+            return false
+        }
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// 自由生成専用のKVキャッシュをすべて消す
+    ///
+    /// - Parameter context: 対象の専用コンテキスト (省略時は保持中のもの)
+    /// - Note: [Hazkey Community Patch]
+    private func clearFreeGenerationKV(context: OpaquePointer? = nil) {
+        if let target = context ?? self.freeGenerationContext {
+            _ = llama_memory_seq_rm(llama_get_memory(target), 0, 0, -1)
+        }
+        self.freeGenerationKVTokens.removeAll()
+    }
+
+    /// EOS以外の制御トークンを含むか確かめる
+    ///
+    /// - Parameter tokens: 調べるトークン列
+    /// - Returns: EOS以外の制御トークンを含むときはtrue
+    /// - Note: [Hazkey Community Patch]
+    private func containsNonEOSControlToken(_ tokens: [llama_token]) -> Bool {
+        tokens.contains { token in
+            token != self.eosToken && llama_vocab_is_control(self.sharedModel.vocab, token)
+        }
+    }
+
+    /// 生成を止める理由があるか判定する
+    ///
+    /// - Parameter start: 計測の起点 (ナノ秒)
+    /// - Returns: 止める理由 (続けられるときはnil)
+    /// - Note: [Hazkey Community Patch]
+    private func freeGenerationStopReason(start: UInt64) -> HazkeyFreeGenerationResult.StopReason? {
+        if ZenzInferencePerf.shared.deadlineExpired() {
+            return .deadline
+        }
+        if DispatchTime.now().uptimeNanoseconds &- start >= Self.freeGenerationTimeBudgetNanoseconds {
+            return .timeBudget
+        }
+        return nil
+    }
+
+    /// 自由生成の結果に停止理由と経過時間を設定する
+    ///
+    /// - Parameters:
+    ///   - result: 途中までの結果
+    ///   - stopReason: 止める理由
+    ///   - start: 計測の起点 (ナノ秒)
+    ///   - clearKV: 専用のKVキャッシュを消すか
+    ///   - context: 対象の専用コンテキスト
+    /// - Returns: 停止理由と経過時間を設定した結果
+    /// - Note: [Hazkey Community Patch]
+    private func finishFreeGeneration(
+        result: HazkeyFreeGenerationResult,
+        stopReason: HazkeyFreeGenerationResult.StopReason,
+        start: UInt64,
+        clearKV: Bool,
+        context: OpaquePointer?
+    ) -> HazkeyFreeGenerationResult {
+        if clearKV {
+            self.clearFreeGenerationKV(context: context)
+        }
+        var finished = result
+        finished.stopReason = stopReason
+        finished.elapsedNanoseconds = DispatchTime.now().uptimeNanoseconds &- start
+        return finished
+    }
+
+    /// 自由生成用のトークン列をまとめてdecodeし、専用のKVキャッシュを更新する
+    ///
+    /// 先頭から一致するトークンのうちfirstLogitsRowより前はキャッシュを使い回し、残りだけ計算する
+    ///
+    /// - Parameters:
+    ///   - tokens: decodeするトークン列
+    ///   - firstLogitsRow: 最初にlogitsが必要な行の位置
+    ///   - context: 専用コンテキスト
+    ///   - batch: 専用バッチ
+    /// - Returns: 成功したときはtrue
+    /// - Note: [Hazkey Community Patch]
+    private func decodeFreeGenerationBundle(
+        tokens: [llama_token],
+        firstLogitsRow: Int,
+        context: OpaquePointer,
+        batch: inout llama_batch
+    ) -> Bool {
+        var commonCount = 0
+        while commonCount < self.freeGenerationKVTokens.count,
+              commonCount < tokens.count,
+              self.freeGenerationKVTokens[commonCount] == tokens[commonCount] {
+            commonCount += 1
+        }
+        let reuseCount = min(commonCount, max(0, firstLogitsRow))
+        _ = llama_memory_seq_rm(
+            llama_get_memory(context),
+            0,
+            llama_pos(reuseCount),
+            -1
+        )
+        self.freeGenerationKVTokens = Array(tokens.prefix(reuseCount))
+        batch.n_tokens = 0
+        for index in reuseCount ..< tokens.count {
+            self.llama_batch_add(
+                &batch,
+                tokens[index],
+                llama_pos(index),
+                [0],
+                logits: index >= firstLogitsRow
+            )
+        }
+        let decoded = llama_decode(context, batch) == 0
+        // 非同期の計算を待ち、ロックを手放す前に終わらせる
+        llama_synchronize(context)
+        guard decoded else {
+            self.clearFreeGenerationKV(context: context)
+            return false
+        }
+        self.freeGenerationKVTokens = tokens
+        return true
+    }
+
+    /// 自由生成用のトークンを1つdecodeする
+    ///
+    /// - Parameters:
+    ///   - token: decodeするトークン
+    ///   - context: 専用コンテキスト
+    ///   - batch: 専用バッチ
+    /// - Returns: 成功したときはtrue
+    /// - Note: [Hazkey Community Patch]
+    private func decodeFreeGenerationToken(
+        _ token: llama_token,
+        context: OpaquePointer,
+        batch: inout llama_batch
+    ) -> Bool {
+        let position = self.freeGenerationKVTokens.count
+        batch.n_tokens = 0
+        self.llama_batch_add(
+            &batch,
+            token,
+            llama_pos(position),
+            [0],
+            logits: true
+        )
+        let decoded = llama_decode(context, batch) == 0
+        // 非同期の計算を待ち、ロックを手放す前に終わらせる
+        llama_synchronize(context)
+        guard decoded else {
+            self.clearFreeGenerationKV(context: context)
+            return false
+        }
+        self.freeGenerationKVTokens.append(token)
+        return true
+    }
+
+    /// 自由生成専用コンテキストでトークンを生成する
+    ///
+    /// proofがあれば確認済みのトークン列を使い、無ければ下書きのトークン列をモデルの出力と照合する
+    /// EOSで止まったときだけ表記を返す
+    ///
+    /// - Parameters:
+    ///   - promptTokens: 評価と同じプロンプトのトークン列
+    ///   - proof: 候補評価で得た確認済みのトークン列
+    ///   - draftTokens: 下書きに使う候補のトークン列
+    ///   - maxNewTokens: 出力全体のトークン数の上限
+    /// - Returns: 自由生成の結果
+    /// - Note: [Hazkey Community Patch]
+    func hazkeyFreeGenerate(
+        promptTokens: [llama_token],
+        proof: HazkeyArgmaxProof?,
+        draftTokens: [llama_token],
+        maxNewTokens: Int
+    ) -> HazkeyFreeGenerationResult {
+        var result = HazkeyFreeGenerationResult()
+        guard !promptTokens.isEmpty, maxNewTokens > 0 else {
+            result.skipReason = .evaluationError
+            return result
+        }
+        let bundleTokens = promptTokens + (proof?.chainTokens ?? draftTokens)
+        let firstLogitsRow = proof == nil ? promptTokens.count - 1 : bundleTokens.count - 1
+        guard bundleTokens.count <= Int(self.n_len),
+              bundleTokens.count + maxNewTokens <= Int(self.n_len) else {
+            result.skipReason = .capacity
+            return result
+        }
+        if let proof, proof.endsWithEOS {
+            let start = DispatchTime.now().uptimeNanoseconds
+            result.usedVerifiedChain = true
+            guard proof.chainTokens.count <= maxNewTokens else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .tokenLimit,
+                    start: start,
+                    clearKV: true,
+                    context: nil
+                )
+            }
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: nil
+                )
+            }
+            if self.containsNonEOSControlToken(proof.chainTokens) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .controlToken,
+                    start: start,
+                    clearKV: true,
+                    context: nil
+                )
+            }
+            let text = self.decodeTokens(proof.chainTokens)
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: nil
+                )
+            }
+            result.text = text
+            return self.finishFreeGeneration(
+                result: result,
+                stopReason: .eos,
+                start: start,
+                clearKV: false,
+                context: nil
+            )
+        }
+        let preparation = self.prepareFreeGenerationContext()
+        result.attemptedContextCreation = preparation.attemptedContextCreation
+        result.createdContext = preparation.createdContext
+        guard let context = preparation.context, let preparedBatch = preparation.batch else {
+            result.skipReason = .contextCreationFailed
+            return result
+        }
+        var batch = preparedBatch
+        let start = DispatchTime.now().uptimeNanoseconds
+
+        var outputTokens: [llama_token]
+        var candidateToken: llama_token?
+        if let proof {
+            result.usedVerifiedChain = true
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            result.decodeCount += 1
+            guard self.decodeFreeGenerationBundle(
+                tokens: bundleTokens,
+                firstLogitsRow: firstLogitsRow,
+                context: context,
+                batch: &batch
+            ) else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .decodeFailed,
+                    start: start,
+                    clearKV: false,
+                    context: context
+                )
+            }
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            guard let logits = llama_get_logits_ith(context, -1) else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .decodeFailed,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            let scan = HazkeyArgmaxScan.scan(UnsafePointer(logits), count: self.vocabSize)
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            guard scan.isFinite else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .nonFinite,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            if self.containsNonEOSControlToken(proof.chainTokens) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .controlToken,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            outputTokens = proof.chainTokens
+            candidateToken = scan.token
+        } else {
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            result.decodeCount += 1
+            guard self.decodeFreeGenerationBundle(
+                tokens: bundleTokens,
+                firstLogitsRow: firstLogitsRow,
+                context: context,
+                batch: &batch
+            ) else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .decodeFailed,
+                    start: start,
+                    clearKV: false,
+                    context: context
+                )
+            }
+            var verifiedCount = 0
+            var mismatchToken: llama_token?
+            for offset in 0 ... draftTokens.count {
+                if let reason = self.freeGenerationStopReason(start: start) {
+                    return self.finishFreeGeneration(
+                        result: result,
+                        stopReason: reason,
+                        start: start,
+                        clearKV: true,
+                        context: context
+                    )
+                }
+                let rowPosition = promptTokens.count - 1 + offset
+                guard let logits = llama_get_logits_ith(
+                    context,
+                    Int32(rowPosition - bundleTokens.count)
+                ) else {
+                    return self.finishFreeGeneration(
+                        result: result,
+                        stopReason: .decodeFailed,
+                        start: start,
+                        clearKV: true,
+                        context: context
+                    )
+                }
+                let scan = HazkeyArgmaxScan.scan(UnsafePointer(logits), count: self.vocabSize)
+                if let reason = self.freeGenerationStopReason(start: start) {
+                    return self.finishFreeGeneration(
+                        result: result,
+                        stopReason: reason,
+                        start: start,
+                        clearKV: true,
+                        context: context
+                    )
+                }
+                guard scan.isFinite else {
+                    return self.finishFreeGeneration(
+                        result: result,
+                        stopReason: .nonFinite,
+                        start: start,
+                        clearKV: true,
+                        context: context
+                    )
+                }
+                if offset < draftTokens.count {
+                    if scan.token != draftTokens[offset] {
+                        // 同じdecodeで計算した残りの行にも非有限値が無いか確かめる
+                        for laterOffset in (offset + 1) ... draftTokens.count {
+                            if let reason = self.freeGenerationStopReason(start: start) {
+                                return self.finishFreeGeneration(
+                                    result: result,
+                                    stopReason: reason,
+                                    start: start,
+                                    clearKV: true,
+                                    context: context
+                                )
+                            }
+                            let laterRow = promptTokens.count - 1 + laterOffset
+                            guard let laterLogits = llama_get_logits_ith(
+                                context,
+                                Int32(laterRow - bundleTokens.count)
+                            ), HazkeyArgmaxScan.scan(
+                                UnsafePointer(laterLogits),
+                                count: self.vocabSize
+                            ).isFinite else {
+                                return self.finishFreeGeneration(
+                                    result: result,
+                                    stopReason: .nonFinite,
+                                    start: start,
+                                    clearKV: true,
+                                    context: context
+                                )
+                            }
+                        }
+                        let keepCount = promptTokens.count + offset
+                        _ = llama_memory_seq_rm(
+                            llama_get_memory(context),
+                            0,
+                            llama_pos(keepCount),
+                            -1
+                        )
+                        self.freeGenerationKVTokens = Array(bundleTokens.prefix(keepCount))
+                        verifiedCount = offset
+                        mismatchToken = scan.token
+                        break
+                    }
+                } else {
+                    verifiedCount = draftTokens.count
+                    mismatchToken = scan.token
+                }
+            }
+            guard let next = mismatchToken else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .decodeFailed,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            outputTokens = Array(draftTokens.prefix(verifiedCount))
+            if self.containsNonEOSControlToken(outputTokens) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .controlToken,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            candidateToken = next
+        }
+
+        while let token = candidateToken {
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            if outputTokens.count > maxNewTokens {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .tokenLimit,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            if token == self.eosToken {
+                if let reason = self.freeGenerationStopReason(start: start) {
+                    return self.finishFreeGeneration(
+                        result: result,
+                        stopReason: reason,
+                        start: start,
+                        clearKV: true,
+                        context: context
+                    )
+                }
+                let text = self.decodeTokens(outputTokens)
+                if let reason = self.freeGenerationStopReason(start: start) {
+                    return self.finishFreeGeneration(
+                        result: result,
+                        stopReason: reason,
+                        start: start,
+                        clearKV: true,
+                        context: context
+                    )
+                }
+                result.text = text
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .eos,
+                    start: start,
+                    clearKV: false,
+                    context: context
+                )
+            }
+            if outputTokens.count >= maxNewTokens {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .tokenLimit,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            if llama_vocab_is_control(self.sharedModel.vocab, token) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .controlToken,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            result.decodeCount += 1
+            guard self.decodeFreeGenerationToken(token, context: context, batch: &batch) else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .decodeFailed,
+                    start: start,
+                    clearKV: false,
+                    context: context
+                )
+            }
+            outputTokens.append(token)
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            guard let logits = llama_get_logits_ith(context, -1) else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .decodeFailed,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            let scan = HazkeyArgmaxScan.scan(UnsafePointer(logits), count: self.vocabSize)
+            if let reason = self.freeGenerationStopReason(start: start) {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: reason,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            guard scan.isFinite else {
+                return self.finishFreeGeneration(
+                    result: result,
+                    stopReason: .nonFinite,
+                    start: start,
+                    clearKV: true,
+                    context: context
+                )
+            }
+            candidateToken = scan.token
+        }
+        return self.finishFreeGeneration(
+            result: result,
+            stopReason: .decodeFailed,
+            start: start,
+            clearKV: true,
+            context: context
+        )
     }
 }
 

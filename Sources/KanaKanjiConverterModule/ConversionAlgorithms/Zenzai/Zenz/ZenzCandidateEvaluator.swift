@@ -115,7 +115,9 @@ struct ZenzCandidateEvaluator {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache,
         wordProtection: Kana2Kanji.ZenzaiWordProtection = Kana2Kanji.ZenzaiWordProtection(),
-        previousEvaluationPrompt: inout String?
+        previousEvaluationPrompt: inout String?,
+        // [Hazkey Community Patch] 自由生成用の証明収集器 (nilなら無効)
+        argmaxCollector: HazkeyArgmaxCollector? = nil
     ) -> CandidateEvaluationResult {
         // 固定された部分は、表記を左文脈に移し、読みを入力から除いて、残りだけを評価する。
         // モデルは固定された表記が読みを消費したことを知らないので、残したまま評価すると続きの判断がずれる。
@@ -133,7 +135,8 @@ struct ZenzCandidateEvaluator {
                 versionDependentConfig: versionDependentConfig,
                 memoizationCache: memoizationCache,
                 wordProtection: wordProtection,
-                previousEvaluationPrompt: &previousEvaluationPrompt
+                previousEvaluationPrompt: &previousEvaluationPrompt,
+                argmaxCollector: argmaxCollector
             )
         }
         let fixed = Array(prefixConstraint.constraint.prefix(fixedPrefix.byteCount))
@@ -154,7 +157,9 @@ struct ZenzCandidateEvaluator {
             versionDependentConfig: self.appendingLeftSideContext(String(decoding: fixed, as: UTF8.self), to: versionDependentConfig),
             memoizationCache: memoizationCache,
             wordProtection: wordProtection,
-            previousEvaluationPrompt: &previousEvaluationPrompt
+            previousEvaluationPrompt: &previousEvaluationPrompt,
+            argmaxCollector: argmaxCollector,
+            recordsArgmaxProof: false
         )
         return self.prepending(fixed, to: result)
     }
@@ -170,8 +175,21 @@ struct ZenzCandidateEvaluator {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache,
         wordProtection: Kana2Kanji.ZenzaiWordProtection = Kana2Kanji.ZenzaiWordProtection(),
-        previousEvaluationPrompt: inout String?
+        previousEvaluationPrompt: inout String?,
+        // [Hazkey Community Patch] 評価ごとにrecordを必ず1回呼ぶ
+        argmaxCollector: HazkeyArgmaxCollector? = nil,
+        // プロンプトが異なる評価では証明を作らず有限性だけ確認する
+        recordsArgmaxProof: Bool = true
     ) -> CandidateEvaluationResult {
+        // [Hazkey Community Patch] 早期return時も含め1回記録する
+        var argmaxProofToRecord: HazkeyArgmaxProof?
+        defer {
+            argmaxCollector?.record(argmaxProofToRecord)
+        }
+        let checksFiniteness = argmaxCollector != nil
+            && !(argmaxCollector?.isNonFinite ?? false)
+        let scansArgmax = checksFiniteness && personalizationMode == nil
+        let tracksArgmax = scansArgmax && recordsArgmaxProof
         debug("Evaluate", candidate)
         var userDictionaryPrompt = ""
         if !context.isJinenModel {
@@ -225,12 +243,6 @@ struct ZenzCandidateEvaluator {
         if let cacheKey, let cached = memoizationCache.cachedEvaluation(for: cacheKey) {
             return cached
         }
-        func finish(_ result: CandidateEvaluationResult) -> CandidateEvaluationResult {
-            if let cacheKey, result != .error {
-                memoizationCache.cacheEvaluation(result, for: cacheKey)
-            }
-            return result
-        }
 
         let promptTokens = context.encodeEvaluationPrompt(
             prompt,
@@ -264,6 +276,36 @@ struct ZenzCandidateEvaluator {
         }
 
         var tokens = promptTokens + candidateTokens
+        // [Hazkey Community Patch] 評価中の最大トークン列
+        var argmaxChain: HazkeyArgmaxChain?
+        if tracksArgmax {
+            // 省いた先頭が前のchainTokensと一致する場合だけ引き継ぐ
+            if addressedTokenCount > 0 {
+                if let inherited = HazkeyArgmaxProofRules.inheritedPrefix(
+                    previous: argmaxCollector?.lastProof,
+                    promptTokens: promptTokens,
+                    skippedTokens: Array(candidateTokens.prefix(addressedTokenCount))
+                ) {
+                    argmaxChain = HazkeyArgmaxChain(inherited: inherited)
+                } else {
+                    argmaxChain = nil
+                }
+            } else {
+                argmaxChain = HazkeyArgmaxChain()
+            }
+        }
+        func finish(_ result: CandidateEvaluationResult) -> CandidateEvaluationResult {
+            if let argmaxChain, result != .error, !(argmaxCollector?.isNonFinite ?? false) {
+                argmaxProofToRecord = argmaxChain.proof(
+                    promptTokens: promptTokens,
+                    candidateTokens: Array(tokens[promptTokens.count...])
+                )
+            }
+            if let cacheKey, result != .error {
+                memoizationCache.cacheEvaluation(result, for: cacheKey)
+            }
+            return result
+        }
         let startOffset = promptTokens.count - 1 + addressedTokenCount
         let n_vocab = Int(context.vocabSize)
         var learnedTokenPriorities: [Float]? = if needsLearnedPriorities {
@@ -422,6 +464,7 @@ struct ZenzCandidateEvaluator {
                 let endIndex = startIndex + n_vocab
                 var tokenHeap = FixedSizeHeap<TokenAndLogit>(size: requestRichCandidates ? 3 : 0)
                 let maxItem: TokenAndLogit
+                var argmaxResult: (token: NeuralToken, isFinite: Bool)?
                 let vocabScanStartedAt = ZenzInferencePerf.shared.now()
 
                 if let (mode, baseLM, personalLM) = personalizationMode, mode.alpha > 0 {
@@ -472,19 +515,52 @@ struct ZenzCandidateEvaluator {
                         maxItem = maximum
                     }
                 } else if requestRichCandidates {
-                    for index in startIndex ..< endIndex {
-                        tokenHeap.insertIfPossible(
-                            TokenAndLogit(
-                                token: NeuralToken(index - startIndex),
-                                logit: logits[index]
+                    if scansArgmax {
+                        // [Hazkey Community Patch] ヒープは同点をID順で選ばないため、小さいIDの最大と有限性も同時に求める
+                        var maximumToken = 0
+                        var maximumLogit = logits[startIndex]
+                        var isFinite = maximumLogit.isFinite
+                        for index in startIndex ..< endIndex {
+                            let logit = logits[index]
+                            tokenHeap.insertIfPossible(
+                                TokenAndLogit(
+                                    token: NeuralToken(index - startIndex),
+                                    logit: logit
+                                )
                             )
-                        )
+                            isFinite = isFinite && logit.isFinite
+                            if logit > maximumLogit {
+                                maximumToken = index - startIndex
+                                maximumLogit = logit
+                            }
+                        }
+                        argmaxResult = (NeuralToken(maximumToken), isFinite)
+                    } else {
+                        for index in startIndex ..< endIndex {
+                            tokenHeap.insertIfPossible(
+                                TokenAndLogit(
+                                    token: NeuralToken(index - startIndex),
+                                    logit: logits[index]
+                                )
+                            )
+                        }
                     }
                     guard let maximum = tokenHeap.max else {
                         debug("Max Item could not be found for unknown reason")
                         return .error
                     }
                     maxItem = maximum
+                } else if scansArgmax {
+                    // [Hazkey Community Patch] 同点は小さいIDを選びつつ有限性も確認する
+                    let scan = HazkeyArgmaxScan.scan(
+                        UnsafePointer(logits.advanced(by: startIndex)),
+                        count: n_vocab
+                    )
+                    argmaxResult = scan
+                    maxItem = TokenAndLogit(
+                        token: scan.token,
+                        logit: logits[startIndex + Int(scan.token)]
+                    )
                 } else {
                     var maximumToken = 0
                     var maximumLogit = logits[startIndex]
@@ -500,7 +576,19 @@ struct ZenzCandidateEvaluator {
                         logit: maximumLogit
                     )
                 }
+                if checksFiniteness, argmaxResult == nil {
+                    // [Hazkey Community Patch] 個人化経路でも元logitsの有限性を確認する
+                    argmaxResult = HazkeyArgmaxScan.scan(
+                        UnsafePointer(logits.advanced(by: startIndex)),
+                        count: n_vocab
+                    )
+                }
                 vocabScanNanoseconds &+= ZenzInferencePerf.shared.elapsed(since: vocabScanStartedAt)
+                if let argmaxResult, !argmaxResult.isFinite {
+                    // [Hazkey Community Patch] 非有限値があれば要求全体の自由生成とこの証明を止める
+                    argmaxCollector?.markNonFinite()
+                    argmaxChain = nil
+                }
 
                 // [Hazkey Community Patch]
                 // トークンの判定は candidateTokenDecision(...) にまとめ、ユーザ辞書の語の範囲のトークンは常に受け入れる
@@ -526,6 +614,9 @@ struct ZenzCandidateEvaluator {
                     isUserDictionaryToken: isUserDictionaryToken
                 ) {
                 case .wholeResult:
+                    if let argmaxToken = argmaxResult?.token {
+                        argmaxChain?.record(adoptedToken: nil, argmaxToken: argmaxToken, eosToken: context.eosToken)
+                    }
                     let data = Data(constraintPrefix())
                     let wholeResult = String(data: data, encoding: .utf8) ?? ""
                     return finish(.wholeResult(wholeResult))
@@ -533,11 +624,17 @@ struct ZenzCandidateEvaluator {
                     let maxPiece = piece(maxItem.token)
                     if retokenizationCount < Self.maxArgmaxRetokenizations,
                        let tail = retokenizedTail(at: i, maxPiece: maxPiece) {
+                        if let argmaxToken = argmaxResult?.token {
+                            argmaxChain?.record(adoptedToken: maxItem.token, argmaxToken: argmaxToken, eosToken: context.eosToken)
+                        }
                         applyRetokenization(at: i, maxToken: maxItem.token, tail: tail)
                         retokenizationCount += 1
                         retokenizedIndex = i
                         score += maxItem.logit
                         return nil
+                    }
+                    if let argmaxToken = argmaxResult?.token {
+                        argmaxChain?.record(adoptedToken: nil, argmaxToken: argmaxToken, eosToken: context.eosToken)
                     }
                     let bytes = constraintPrefix() + maxPiece
                     return finish(
@@ -546,6 +643,9 @@ struct ZenzCandidateEvaluator {
                         )
                     )
                 case .accept(let collectsAlternatives):
+                    if let argmaxToken = argmaxResult?.token {
+                        argmaxChain?.record(adoptedToken: tokenID, argmaxToken: argmaxToken, eosToken: context.eosToken)
+                    }
                     if collectsAlternatives && requestRichCandidates {
                         tokenHeap.removeMax()
                         let prefix = constraintPrefix()

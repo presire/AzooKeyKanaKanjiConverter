@@ -7,4 +7,7 @@ public struct ConversionResult: Sendable {
     public var englishPredictionResults: [Candidate] = []
     /// 変換候補のうち最初の文節を変換したもの
     public var firstClauseResults: [Candidate]
+    // [Hazkey Community Patch]
+    /// Jinenの自由生成の結果 (未要求・Zenzai未使用時はnil)
+    public var hazkeyFreeGeneration: HazkeyFreeGenerationResult? = nil
 }
