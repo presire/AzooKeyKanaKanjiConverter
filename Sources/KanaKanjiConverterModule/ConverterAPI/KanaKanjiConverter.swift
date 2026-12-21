@@ -128,7 +128,8 @@ public final class KanaKanjiConverter {
     private var zenz: Zenz?
     /// 開いている訂正履歴 (保存先・モデル・バックエンドの組で使い回す)
     ///
-    /// - Note: [Hazkey Community Patch] Linuxのllama.cpp直接経路に対応するため、バックエンドはライブラリのURLではなく識別子で持つ
+    /// - Note: [Hazkey Community Patch]
+    ///   Linuxのllama.cpp直接経路に対応するため、バックエンドはライブラリのURLではなく識別子で持つ
     private var nagamochiHistory: (directory: URL, model: URL, backend: String, store: NagamochiCorrectionHistory)?
     private var nagamochiSearchDictionary: (terms: Set<NagamochiCorrectionTerm>, state: DicdataStoreState)?
     private var nagamochiMemoizedCheckpointID: UUID?
@@ -138,6 +139,14 @@ public final class KanaKanjiConverter {
     private var zenzaiPersonalization: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?
     public private(set) var zenzStatus: String = ""
     private var dicdataStoreState: DicdataStoreState
+    /// requestCandidatesの呼び出し深さ (計測有効時のみ更新する)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    private var perfRequestDepth = 0
+    /// 深さ1のprocessResult実行中に完了したニューラル予測の時間 (ナノ秒、計測有効時のみ更新する)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    private var perfNestedNeuralPredictionNanoseconds: UInt64 = 0
 
     private var currentSessionState: ConversionSessionState {
         self.sessions[self.activeSessionID] ?? .init()
@@ -236,7 +245,8 @@ public final class KanaKanjiConverter {
     public func recordNagamochiCorrection(
         _ candidate: Candidate, replacing previousCandidate: Candidate? = nil, options: ConvertRequestOptions
     ) throws -> Bool {
-        // [Hazkey Community Patch] Zenzaiが無効なときはモデルを読み込まない。
+        // [Hazkey Community Patch]
+        // Zenzaiが無効なときはモデルを読み込まない
         // Linuxは通常のZenzai経路で再帰型モデルを使うため、読み込んだモデルで再帰型かどうかを判定する
         guard options.zenzaiMode.enabled, options.learningType.needUpdateMemory, candidate.isLearningTarget,
               previousCandidate?.text != candidate.text,
@@ -260,7 +270,8 @@ public final class KanaKanjiConverter {
 
     /// Removes the persisted Nagamochi history for the weights and backend in mode.
     public func resetNagamochiCorrectionHistory(_ mode: ConvertRequestOptions.ZenzaiMode) throws {
-        // [Hazkey Community Patch] 指定したモデルを再帰型として読み込み済みなら、Linuxのllama.cpp直接経路の履歴も消す
+        // [Hazkey Community Patch]
+        // 指定したモデルを再帰型として読み込み済みなら、Linuxのllama.cpp直接経路の履歴も消す
         let isRecurrent = self.zenz.map { $0.resourceURL == mode.weightURL && $0.isRecurrent } ?? false
         guard let store = try self.correctionHistory(for: mode, isRecurrent: isRecurrent) else { return }
         try store.clear()
@@ -278,7 +289,8 @@ public final class KanaKanjiConverter {
     ///   - isRecurrent: 読み込んだモデルが再帰型かどうか
     /// - Returns: 訂正履歴 (保存先が無いときと再帰型でないときはnil)
     ///
-    /// - Note: [Hazkey Community Patch] Linuxのllama.cpp直接経路に対応
+    /// - Note: [Hazkey Community Patch]
+    ///   Linuxのllama.cpp直接経路に対応
     private func correctionHistory(for mode: ConvertRequestOptions.ZenzaiMode, isRecurrent: Bool) throws -> NagamochiCorrectionHistory? {
         guard let directory = mode.correctionHistoryDirectory else { return nil }
         let backend: String
@@ -310,7 +322,8 @@ public final class KanaKanjiConverter {
     ///
     /// 保存先の訂正履歴を外部で消したあとに呼ぶと、次の変換で保存先から読み直す
     ///
-    /// - Note: [Hazkey Community Patch] 学習データの削除と連動させるために追加
+    /// - Note: [Hazkey Community Patch]
+    ///   学習データの削除と連動させるために追加
     public func discardNagamochiCorrectionHistoryCache() {
         self.nagamochiHistory = nil
         self.nagamochiSearchDictionary = nil
@@ -339,7 +352,8 @@ public final class KanaKanjiConverter {
     /// - Returns: 消した記録の件数
     /// - Throws: 訂正履歴を書き換えられなかったとき (残りの保存先も処理してから最初のエラーを投げる)
     ///
-    /// - Note: [Hazkey Community Patch] 学習データの削除と連動させるために追加
+    /// - Note: [Hazkey Community Patch]
+    ///   学習データの削除と連動させるために追加
     @discardableResult
     public func forgetNagamochiCorrections(_ terms: [(reading: String, surface: String)], directory: URL) throws -> Int {
         let targets = Set(terms.map { (NagamochiCorrectionTerm.normalize($0.reading), $0.surface) }.map { "\($0.0)\u{0}\($0.1)" })
@@ -479,8 +493,19 @@ public final class KanaKanjiConverter {
     ///   - backend: 推論バックエンドの種別 (上流のNagamochi対応で追加)
     /// - Returns: 利用可能なZenzaiモデル (読込に失敗した場合はnil)
     package func getModel(modelURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig(), backend: ZenzaiBackend = .zenz) -> Zenz? {
+        // [Hazkey Community Patch]
+        // 呼び出し元に関わらずモデル取得の時間と結果を記録する
+        let perf = ZenzInferencePerf.shared
+        let start = perf.now()
         if let model = self.zenz, Zenz.canReuse(cachedURL: model.resourceURL, cachedDeviceConfig: model.deviceConfig, requestedURL: modelURL, requestedDeviceConfig: deviceConfig, cachedBackend: model.backend, requestedBackend: backend) {
             self.zenzStatus = "load \(modelURL.absoluteString)"
+            if start != 0 {
+                let elapsed = perf.elapsed(since: start)
+                perf.count {
+                    $0.modelLoadNanoseconds &+= elapsed
+                    $0.modelCacheHitCount += 1
+                }
+            }
             return model
         } else {
             do {
@@ -492,9 +517,23 @@ public final class KanaKanjiConverter {
                     return next
                 }
                 self.zenzStatus = "load \(modelURL.absoluteString)"
+                if start != 0 {
+                    let elapsed = perf.elapsed(since: start)
+                    perf.count {
+                        $0.modelLoadNanoseconds &+= elapsed
+                        $0.modelLoadCount += 1
+                    }
+                }
                 return self.zenz
             } catch {
                 self.zenzStatus = "load \(modelURL.absoluteString)    " + error.localizedDescription
+                if start != 0 {
+                    let elapsed = perf.elapsed(since: start)
+                    perf.count {
+                        $0.modelLoadNanoseconds &+= elapsed
+                        $0.modelLoadFailureCount += 1
+                    }
+                }
                 return nil
             }
         }
@@ -639,7 +678,8 @@ public final class KanaKanjiConverter {
     ///   - dicdata: ユーザ辞書エントリです。動的ユーザ辞書エントリは検索効率が悪いため、現実的な件数に抑えてください。
     ///   - shortcuts: ユーザショートカットエントリです。Rubyに完全一致する場合のみ利用されます。こちらも現実的な件数に抑えてください。
     public func importDynamicUserDictionary(_ dicdata: [DicdataElement], shortcuts: [DicdataElement] = []) {
-        // [Hazkey Community Patch] 変更前か変更後に語があれば、前の辞書から作った変換結果を全セッションで捨てる
+        // [Hazkey Community Patch]
+        // 変更前か変更後に語があれば、前の辞書から作った変換結果を全セッションで捨てる
         let hadEntries = !self.dicdataStoreState.dynamicUserDictionary.isEmpty
             || !self.dicdataStoreState.dynamicUserShortcuts.isEmpty
         self.dicdataStoreState.importDynamicUserDictionary(dicdata, shortcuts: shortcuts)
@@ -858,7 +898,7 @@ public final class KanaKanjiConverter {
     ///
     /// 一時記憶 (未永続化の学習) は含まない
     ///
-    /// 一時記憶は pendingLearningMemoryKeys(exactReadings:) で取得する
+    /// 一時記憶はpendingLearningMemoryKeys(exactReadings:) で取得する
     ///
     /// - Parameter exactReadings: 完全一致で探す読みの一覧
     /// - Returns: 読みと表記と品詞IDのキーの一覧
@@ -1121,6 +1161,20 @@ public final class KanaKanjiConverter {
         guard options.zenzaiMode.enabled, options.experimentalZenzaiPredictiveInput else {
             return []
         }
+        // [Hazkey Community Patch]
+        // ニューラル予測全体 (別セッションのrequestCandidatesを含む) をL4の親として計測し、深さ1のprocessResultから差し引けるよう積算する
+        let perf = ZenzInferencePerf.shared
+        let neuralStart = perf.now()
+        let recordNestedNeural = neuralStart != 0 && self.perfRequestDepth == 1
+        defer {
+            if neuralStart != 0 {
+                let elapsed = perf.elapsed(since: neuralStart)
+                if recordNestedNeural {
+                    self.perfNestedNeuralPredictionNanoseconds &+= elapsed
+                }
+                perf.count { $0.neuralPredictionNanoseconds &+= elapsed }
+            }
+        }
         let leftSideContext: String = switch options.zenzaiMode.versionDependentMode {
         case .v2(let mode):
             mode.leftSideContext ?? ""
@@ -1311,6 +1365,24 @@ public final class KanaKanjiConverter {
     /// - Note:
     ///   現在の実装は非常に複雑な方法で候補の順序を決定している。
     private func processResult(inputData: ComposingText, result: (result: LatticeNode, lattice: Lattice), options: ConvertRequestOptions) -> ConversionResult {
+        // [Hazkey Community Patch]
+        // 深さ1でのみprocessResultの全体時間を計り、実行中のニューラル予測時間を除いた排他時間をL3へ記録する
+        let perf = ZenzInferencePerf.shared
+        let measureL3 = perf.enabled && self.perfRequestDepth == 1
+        let processStart = measureL3 ? perf.now() : 0
+        let savedNestedNeural = measureL3 ? self.perfNestedNeuralPredictionNanoseconds : 0
+        if measureL3 {
+            self.perfNestedNeuralPredictionNanoseconds = 0
+        }
+        defer {
+            if measureL3 {
+                let total = perf.elapsed(since: processStart)
+                let neural = self.perfNestedNeuralPredictionNanoseconds
+                self.perfNestedNeuralPredictionNanoseconds = savedNestedNeural
+                let exclusive = total > neural ? total - neural : 0
+                perf.count { $0.processResultNanoseconds &+= exclusive }
+            }
+        }
         self.updateCurrentSessionState {
             $0.previousInputData = inputData
             $0.lattice = result.lattice
@@ -1323,8 +1395,8 @@ public final class KanaKanjiConverter {
         let clauseResult = result.result.getCandidateData()
         if clauseResult.isEmpty {
             // [Hazkey Community Patch]
-            // 予測なしの要求 ([Space] の変換など) は予測候補を作らないため、入力中に作った予測候補のキャッシュを消さない
-            // [Esc] で入力中の表示へ戻したとき、同じ予測候補を返すため (以下の予測候補のキャッシュの消去・更新も同じ条件にする)
+            // 予測なしの要求 ([Space]の変換など) は予測候補を作らないため、入力中に作った予測候補のキャッシュを消さない
+            // [Esc]で入力中の表示へ戻したとき、同じ予測候補を返すため (以下の予測候補のキャッシュの消去・更新も同じ条件にする)
             if options.requireJapanesePrediction.isEnabled {
                 self.invalidateStablePredictionCandidateCache()
             }
@@ -1373,7 +1445,8 @@ public final class KanaKanjiConverter {
         }()
 
         if case .完全一致 = options.requestQuery {
-            // [Hazkey Community Patch] 予測なしの要求では予測候補のキャッシュを消さない (上の clauseResult.isEmpty の分岐と同じ理由)
+            // [Hazkey Community Patch]
+            // 予測なしの要求では予測候補のキャッシュを消さない (上のclauseResult.isEmptyの分岐と同じ理由)
             if options.requireJapanesePrediction.isEnabled {
                 self.invalidateStablePredictionCandidateCache()
             }
@@ -1432,7 +1505,8 @@ public final class KanaKanjiConverter {
                     bestThreePredictionCandidates = []
                 }
             } else {
-                // [Hazkey Community Patch] 予測なしの要求では予測候補のキャッシュを消さない (clauseResult.isEmpty の分岐と同じ理由)
+                // [Hazkey Community Patch]
+                // 予測なしの要求では予測候補のキャッシュを消さない (clauseResult.isEmptyの分岐と同じ理由)
                 if options.requireJapanesePrediction.isEnabled {
                     self.invalidateStablePredictionCandidateCache()
                 }
@@ -1548,7 +1622,7 @@ public final class KanaKanjiConverter {
         }
 
         // [Hazkey Community Patch]
-        // 予測なしの要求では predictionResults が常に空で、更新するとキャッシュが消えるため、予測ありの要求でだけ更新する
+        // 予測なしの要求ではpredictionResultsが常に空で、更新するとキャッシュが消えるため、予測ありの要求でだけ更新する
         if options.requireJapanesePrediction.isEnabled {
             self.updateStablePredictionCandidateCache(inputData: inputData, inputStyle: inputStyle, candidates: predictionResults)
         }
@@ -1593,6 +1667,16 @@ public final class KanaKanjiConverter {
     private func matchingNagamochiTerms(
         _ store: NagamochiCorrectionHistory, input: ComposingText
     ) -> Set<NagamochiCorrectionTerm> {
+        // [Hazkey Community Patch]
+        // Nagamochiの訂正語照合の時間を記録する
+        let perf = ZenzInferencePerf.shared
+        let start = perf.now()
+        defer {
+            if start != 0 {
+                let elapsed = perf.elapsed(since: start)
+                perf.count { $0.nagamochiTermsNanoseconds &+= elapsed }
+            }
+        }
         let composing = input.isAtEndIndex ? input : input.prefixToCursorPosition()
         let reading = NagamochiCorrectionTerm.normalize(composing.convertTarget)
         let terms = store.terms
@@ -1642,8 +1726,15 @@ public final class KanaKanjiConverter {
 
         // FIXME: enable cache based zenzai
         if zenzaiMode.enabled, let model = self.getModel(modelURL: zenzaiMode.weightURL, deviceConfig: zenzaiMode.deviceConfig, backend: zenzaiMode.backend) {
+            // [Hazkey Community Patch]
+            // Zenzai分岐の回数を記録する (時間は既存のdraftNanosecondsとinferenceNanosecondsに入る)
+            let perf = ZenzInferencePerf.shared
+            if perf.enabled {
+                perf.count { $0.zenzaiLatticeCount += 1 }
+            }
             let checkpointID: UUID?
-            // [Hazkey Community Patch] Linuxは通常のZenzai経路で再帰型モデルを使うため、読み込んだモデルでも判定する
+            // [Hazkey Community Patch]
+            // Linuxは通常のZenzai経路で再帰型モデルを使うため、読み込んだモデルでも判定する
             if !zenzaiMode.backend.isRecurrent && !model.isRecurrent {
                 checkpointID = nil
             } else if useCorrectionHistory, let store = try? self.correctionHistory(for: zenzaiMode, isRecurrent: model.isRecurrent) {
@@ -1682,8 +1773,45 @@ public final class KanaKanjiConverter {
         }
 
         // [Hazkey Community Patch]
+        // Zenzai以外の4分岐のみ深さ1でL3の格子構築時間と分岐回数を記録する
+        // Zenzai分岐のgetModelはL4のためこの区間の外で終える
+        let perf = ZenzInferencePerf.shared
+        let measureL3 = perf.enabled && self.perfRequestDepth == 1
+        let latticeStart = measureL3 ? perf.now() : 0
+        enum LatticePerfBranch {
+            case all
+            case noChange
+            case afterComplete
+            case changed
+        }
+        var latticeBranch: LatticePerfBranch?
+        defer {
+            if latticeStart != 0 {
+                let elapsed = perf.elapsed(since: latticeStart)
+                perf.count {
+                    $0.latticeNanoseconds &+= elapsed
+                    switch latticeBranch {
+                    case .all:
+                        $0.latticeAllCount += 1
+                    case .noChange:
+                        $0.latticeNoChangeCount += 1
+                    case .afterComplete:
+                        $0.latticeAfterCompleteCount += 1
+                    case .changed:
+                        $0.latticeChangedCount += 1
+                    case nil:
+                        break
+                    }
+                }
+            }
+        }
+
+        // [Hazkey Community Patch]
         // Zenzaiが作ったラティスはキャッシュ命中時に先頭の列だけ、通常時もbest-1の制約付き探索の結果であり差分更新に使うと候補が失われるため作り直す
         if self.currentSessionState.latticeIsFromZenzai {
+            if measureL3 {
+                latticeBranch = .all
+            }
             debug("\(#function): Zenzai由来のラティスを破棄して新規計算用の関数を呼びます")
             let result = converter.kana2lattice_all(
                 conversionTarget,
@@ -1702,6 +1830,9 @@ public final class KanaKanjiConverter {
         }
 
         guard let previousInputData = self.currentSessionState.previousInputData else {
+            if measureL3 {
+                latticeBranch = .all
+            }
             debug("\(#function): 新規計算用の関数を呼びますA")
             let result = converter.kana2lattice_all(
                 conversionTarget,
@@ -1720,6 +1851,9 @@ public final class KanaKanjiConverter {
 
         // 完全一致の場合
         if previousInputData == conversionTarget {
+            if measureL3 {
+                latticeBranch = .noChange
+            }
             let result = converter.kana2lattice_no_change(N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice))
             self.updateCurrentSessionState {
                 $0.previousInputData = conversionTarget
@@ -1730,6 +1864,9 @@ public final class KanaKanjiConverter {
 
         // 文節確定の後の場合
         if let completedData = self.currentSessionState.completedData, previousInputData.inputHasSuffix(inputOf: conversionTarget) {
+            if measureL3 {
+                latticeBranch = .afterComplete
+            }
             debug("\(#function): 文節確定用の関数を呼びます、確定された文節は\(completedData)")
             let result = converter.kana2lattice_afterComplete(conversionTarget, completedData: completedData, N_best: N_best, previousResult: (inputData: previousInputData, lattice: self.currentSessionState.lattice), needTypoCorrection: needTypoCorrection)
             self.updateCurrentSessionState {
@@ -1743,6 +1880,9 @@ public final class KanaKanjiConverter {
         // TODO: 元々はsuffixになっていないが、文節確定の後であるケースで、確定された文節を考慮できるようにする
         // へんかん|する → 変換 する|　のようなパターンで、previousInputData: へんかん, inputData: する, となることがある
 
+        if measureL3 {
+            latticeBranch = .changed
+        }
         let diff = conversionTarget.differenceSuffix(to: previousInputData)
 
         debug("\(#function): 最後尾文字置換用の関数を呼びます、差分は\(diff)")
@@ -1788,11 +1928,34 @@ public final class KanaKanjiConverter {
         if inputData.convertTarget.isEmpty {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
+        // [Hazkey Community Patch]
+        // 計測有効時のみrequestCandidatesの深さを追い、L3の項目を深さ1でのみ記録する
+        let perf = ZenzInferencePerf.shared
+        let perfEnabled = perf.enabled
+        let measureL3: Bool
+        if perfEnabled {
+            self.perfRequestDepth += 1
+            measureL3 = self.perfRequestDepth == 1
+        } else {
+            measureL3 = false
+        }
+        defer {
+            if perfEnabled {
+                self.perfRequestDepth -= 1
+            }
+        }
         if options.shouldResetMemory {
             self.resetMemory()
             try? self.resetNagamochiCorrectionHistory(options.zenzaiMode)
         }
-        self.dicdataStoreState.updateIfRequired(options: options)
+        if measureL3 {
+            let dicdataStart = perf.now()
+            self.dicdataStoreState.updateIfRequired(options: options)
+            let dicdataElapsed = perf.elapsed(since: dicdataStart)
+            perf.count { $0.dicdataUpdateNanoseconds &+= dicdataElapsed }
+        } else {
+            self.dicdataStoreState.updateIfRequired(options: options)
+        }
         let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
         // [Hazkey Community Patch]
         // Zenzai要求中でカーソル途中のときは後処理とセッション状態をカーソルまでの読みで扱う
