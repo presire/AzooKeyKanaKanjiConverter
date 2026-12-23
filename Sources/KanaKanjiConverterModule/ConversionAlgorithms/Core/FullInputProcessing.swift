@@ -15,6 +15,8 @@ extension Kana2Kanji {
     /// - Parameters:
     ///   - inputData: 入力データ。
     ///   - N_best: N_best。
+    ///   - reusesForwardStates: `preprocessedLattice`の各ノードに残る前回の計算結果を再利用する。結果は再利用しない場合と同じになる。
+    ///     `preprocessedLattice`は、同じ入力のラティスか`buildLatticeWithIncrementalCache`で更新したラティスに限る (残したノードより手前へノードを加除したラティスでは古い結果を復元する)。
     /// - Returns:
     ///   変換候補。
     /// ### 実装状況
@@ -32,6 +34,7 @@ extension Kana2Kanji {
         N_best: Int,
         needTypoCorrection: Bool,
         preprocessedLattice: Lattice? = nil,
+        reusesForwardStates: Bool = false,
         dicdataStoreState: DicdataStoreState
     ) -> (result: LatticeNode, lattice: Lattice) {
         debug("新規に計算を行います。inputされた文字列は\(inputData.input.count)文字分の\(inputData.convertTarget)")
@@ -69,6 +72,18 @@ extension Kana2Kanji {
                 rawNodes: rawNodes
             )
         }
+        // [Hazkey Community Patch]
+        if reusesForwardStates {
+            self.searchReusingForwardStates(
+                lattice: lattice,
+                latticeIndices: latticeIndices,
+                indexMap: indexMap,
+                surfaceCount: surfaceCount,
+                nBest: N_best,
+                resultNode: result
+            )
+            return (result: result, lattice: lattice)
+        }
         // 「i文字目から始まるnodes」に対して
         for (isHead, nodeArray) in lattice.indexedNodes(indices: latticeIndices) {
             // それぞれのnodeに対して
@@ -99,6 +114,72 @@ extension Kana2Kanji {
             }
         }
         return (result: result, lattice: lattice)
+    }
+
+    // [Hazkey Community Patch]
+    /// `kana2lattice_all`の探索のうち、前回から変わらないノードの計算を省く
+    /// 遷移元が1つでも変わった位置は全て計算し直し、残りの位置は新しいノードへの遷移だけを計算する
+    private func searchReusingForwardStates(
+        lattice: Lattice,
+        latticeIndices: [LatticeDualIndexMap.DualIndex],
+        indexMap: LatticeDualIndexMap,
+        surfaceCount: Int,
+        nBest: Int,
+        resultNode: LatticeNode
+    ) {
+        /// 遷移先のうち計算が必要なノード (開始位置の入力・表層の番号ごと)
+        var staleInputNodes: [Int: [LatticeNode]] = [:]
+        var staleSurfaceNodes: [Int: [LatticeNode]] = [:]
+        var changedInputIndices: Set<Int> = []
+        var changedSurfaceIndices: Set<Int> = []
+        for index in latticeIndices {
+            let isChanged = index.inputIndex.map(changedInputIndices.contains) ?? false
+                || index.surfaceIndex.map(changedSurfaceIndices.contains) ?? false
+            for node in lattice[index: index] {
+                if !isChanged, let forward = node.unconstrainedForward, forward.startIndex == index, forward.nBest == nBest {
+                    node.prevs = forward.prevs
+                    continue
+                }
+                node.unconstrainedForward = nil
+                switch node.range.startIndex {
+                case .input(let i): staleInputNodes[i, default: []].append(node)
+                case .surface(let i): staleSurfaceNodes[i, default: []].append(node)
+                }
+                let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
+                if let i = nextIndex.inputIndex { changedInputIndices.insert(i) }
+                if let i = nextIndex.surfaceIndex { changedSurfaceIndices.insert(i) }
+            }
+        }
+        for index in latticeIndices {
+            let isHead = index.inputIndex == 0 && index.surfaceIndex == 0
+            for node in lattice[index: index] {
+                // この位置へ至るノードは全て処理済みなので、prevsは以後変わらない
+                if node.unconstrainedForward == nil {
+                    node.unconstrainedForward = .init(startIndex: index, nBest: nBest, prevs: node.prevs)
+                }
+                if node.prevs.isEmpty || self.dicdataStore.shouldBeRemoved(data: node.data) {
+                    continue
+                }
+                let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
+                let reachesEnd = nextIndex.surfaceIndex == surfaceCount
+                let nextNodes = reachesEnd ? nil : LatticeNodeArray(
+                    inputIndexedNodes: nextIndex.inputIndex.flatMap { staleInputNodes[$0] } ?? [],
+                    surfaceIndexedNodes: nextIndex.surfaceIndex.flatMap { staleSurfaceNodes[$0] } ?? []
+                )
+                if let nextNodes, nextNodes.inputIndexedNodes.isEmpty, nextNodes.surfaceIndexedNodes.isEmpty {
+                    continue
+                }
+                let wValue: PValue = node.data.value()
+                node.values = node.prevs.map {
+                    $0.totalValue + wValue + (isHead ? self.dicdataStore.getCCValue($0.data.rcid, node.data.lcid) : 0)
+                }
+                if let nextNodes {
+                    self.updateNextNodes(with: node, nextNodes: nextNodes, nBest: nBest)
+                } else {
+                    self.updateResultNode(with: node, resultNode: resultNode)
+                }
+            }
+        }
     }
 
     func updateResultNode(with node: LatticeNode, resultNode: LatticeNode) {

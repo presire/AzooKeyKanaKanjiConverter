@@ -20,9 +20,22 @@ public final class LatticeNode {
     var range: Lattice.LatticeRange {
         didSet {
             self.registeredNodePayload = nil
+            self.unconstrainedForward = nil
         }
     }
     private var registeredNodePayload: RegisteredNodePayload?
+    // [Hazkey Community Patch]
+    /// 制約なしの探索で確定した`prevs`
+    /// 手前の文字と辞書データが変わらない限り、文末へ文字を加えても同じ値になる
+    var unconstrainedForward: UnconstrainedForward?
+
+    // [Hazkey Community Patch]
+    struct UnconstrainedForward {
+        /// 計算した時の開始位置
+        var startIndex: LatticeDualIndexMap.DualIndex
+        var nBest: Int
+        var prevs: [RegisteredNode]
+    }
 
     /// `EOS`に対応するノード。
     static var EOSNode: LatticeNode {

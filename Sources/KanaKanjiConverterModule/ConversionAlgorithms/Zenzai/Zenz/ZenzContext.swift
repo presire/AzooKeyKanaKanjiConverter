@@ -186,6 +186,20 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var nagamochiTermsNanoseconds: UInt64 = 0
     /// deadlineExpired() がtrueを返した回数 (計測有効時)
     public var deadlineExpiredCount = 0
+    /// all_zenzaiに渡した読みの文字数の最大値
+    public var readingLength = 0
+    /// all_zenzai全体の時間 (ナノ秒)
+    public var zenzaiSearchNanoseconds: UInt64 = 0
+    /// 前回の結果から制約を作る時間 (ナノ秒)
+    public var constraintNanoseconds: UInt64 = 0
+    /// 下書きの前にラティスを用意する時間 (ナノ秒)
+    public var latticePrepareNanoseconds: UInt64 = 0
+    /// 下書きの経路から候補を組み立てる時間 (ナノ秒)
+    public var candidateBuildNanoseconds: UInt64 = 0
+    /// candidateEvaluate全体の時間 (推論を含む、ナノ秒)
+    public var evaluationNanoseconds: UInt64 = 0
+    /// モデルの制約を満たす候補を作れずに探索を打ち切った回数
+    public var constraintGiveUpCount = 0
 
     public init() {}
 }

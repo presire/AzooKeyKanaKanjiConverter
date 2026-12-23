@@ -44,7 +44,7 @@ extension Kana2Kanji {
     ///   - constraint: 照合対象のPrefixConstraint
     ///   - fixedByteCount: 先頭の生UTF-8固定区間のバイト数
     /// - Returns: 照合空間へ変換済みの実効制約バイト列
-    private static func effectiveConstraintBytes(
+    static func effectiveConstraintBytes(
         for constraint: PrefixConstraint,
         fixedByteCount: Int
     ) -> [UInt8] {

@@ -54,6 +54,45 @@ extension Kana2Kanji {
         // このキャッシュの制約と確定候補を作った要求で保護した学習語
         // 保護した語は評価せずに合格させ得るため、保護が異なる要求へ制約を引き継いではならない
         var wordProtection = ZenzaiWordProtection()
+        // [Hazkey Community Patch]
+        /// 候補が、探索を打ち切った時にモデルが認めていた先頭のみかどうか
+        /// 入力全体の評価を終えていないため、末尾へ入力を加えた場合に限り引き継ぐ
+        private(set) var isGiveUpPrefix = false
+
+        // [Hazkey Community Patch]
+        private func canCarryCandidate(to newInputData: ComposingText) -> Bool {
+            !self.isGiveUpPrefix || newInputData.input.starts(with: self.inputData.input)
+        }
+
+        // [Hazkey Community Patch]
+        /// 探索を打ち切った時に、最後に評価した候補のうちモデルが認めた先頭のみを持つコピーを返す
+        ///
+        /// - Parameters:
+        ///   - candidate: 最後に評価した候補
+        ///   - constraint: その評価でモデルが返した制約
+        func givingUp(lastEvaluated candidate: Candidate?, constraint: PrefixConstraint) -> ZenzaiCache {
+            let accepted = candidate.flatMap { Kana2Kanji.acceptedPrefix(of: $0, constraint: constraint) }
+            var cache = self
+            cache.satisfyingCandidate = accepted
+            cache.evaluatedSatisfyingCandidate = accepted
+            cache.isGiveUpPrefix = true
+            return cache
+        }
+
+        // [Hazkey Community Patch]
+        /// 評価を保留した時に、前回のキャッシュからモデルが認めた候補を引き継いだコピーを返す
+        func carryingEvaluatedCandidate(from previous: ZenzaiCache?) -> ZenzaiCache {
+            guard let previous,
+                  let candidate = previous.evaluatedSatisfyingCandidate,
+                  previous.canCarryCandidate(to: self.inputData) else {
+                return self
+            }
+            var cache = self
+            cache.satisfyingCandidate = candidate
+            cache.evaluatedSatisfyingCandidate = candidate
+            cache.isGiveUpPrefix = previous.isGiveUpPrefix
+            return cache
+        }
 
         /// 共有済みの変換結果を使う場合、現在の制約だけを更新し、直近の完全な
         /// ラティスは次の未キャッシュ入力の差分構築用アンカーとして保持する。
@@ -92,7 +131,7 @@ extension Kana2Kanji {
         // Keep the dictionary lattice and any committed prefix. The new
         // recurrent state must evaluate the candidate again.
         func forDifferentHistory() -> ZenzaiCache {
-            ZenzaiCache(
+            var cache = ZenzaiCache(
                 self.inputData,
                 constraint: self.prefixConstraint,
                 satisfyingCandidate: self.satisfyingCandidate,
@@ -104,6 +143,8 @@ extension Kana2Kanji {
                 // 学習語の保護は履歴と無関係なため、そのまま引き継ぐ。
                 wordProtection: self.wordProtection
             )
+            cache.isGiveUpPrefix = self.isGiveUpPrefix
+            return cache
         }
 
         /// 明示的に受け入れた先頭候補だけを残し他のキャッシュ内容を破棄したコピーを返す
@@ -222,9 +263,12 @@ extension Kana2Kanji {
                 ]
                 return starts.compactMap { $0 }.min()
             }
-            if let satisfyingCandidate {
+            if let satisfyingCandidate, self.canCarryCandidate(to: newInputData) {
                 let evaluatedReading = satisfyingCandidate.data.map(\.ruby).joined()
-                let cutoff = wordStart(completedAfter: Self.commonPrefixCount(newReading, evaluatedReading))
+                // [Hazkey Community Patch]
+                // 打ち切った探索では辞書の語を選ぶかの評価を終えていないため、評価済みの読みで始まる語も調べる
+                let evaluatedCount = self.isGiveUpPrefix ? 0 : Self.commonPrefixCount(newReading, evaluatedReading)
+                let cutoff = wordStart(completedAfter: evaluatedCount)
                 var current = newReading[...]
                 var consumedCount = 0
                 var constraint = [UInt8]()
@@ -413,6 +457,16 @@ extension Kana2Kanji {
         // 任意のCPU遅延期限 (HAZKEY_ZENZAI_DEADLINE_MS) の監視窓を開く
         ZenzInferencePerf.shared.beginDeadlineWindow()
         // [Hazkey Community Patch]
+        // 長文で遅くなる箇所を切り分けるための計測
+        let searchStartedAt = ZenzInferencePerf.shared.now()
+        defer {
+            let nanoseconds = ZenzInferencePerf.shared.elapsed(since: searchStartedAt)
+            ZenzInferencePerf.shared.count {
+                $0.readingLength = max($0.readingLength, inputData.convertTarget.count)
+                $0.zenzaiSearchNanoseconds &+= nanoseconds
+            }
+        }
+        // [Hazkey Community Patch]
         // jinen (Qwen3) はNFKC正規化空間で出力するため、辞書表記との制約比較をNFKC正規化して行う (fixRequired/wholeResultの空振り防止)
         let isJinen = zenz.isJinenModel
         let latticeInputData = Self.zenzaiLatticeInputData(for: inputData)
@@ -427,12 +481,15 @@ extension Kana2Kanji {
                 composingText: inputData,
                 inputStyle: inputStyle
             ).droppedSuffixCount > 0
+        let constraintStartedAt = ZenzInferencePerf.shared.now()
         var constraint = zenzaiCache?.getNewConstraint(
             for: latticeInputData,
             userDictionaryIndex: dicdataStoreState.dynamicUserDictionaryIndex,
             protection: wordProtection,
             normalizesUnfixedConstraintForJinen: isJinen
         ) ?? PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen)
+        let constraintNanoseconds = ZenzInferencePerf.shared.elapsed(since: constraintStartedAt)
+        ZenzInferencePerf.shared.count { $0.constraintNanoseconds &+= constraintNanoseconds }
         let prefixCandidate = zenzaiCache?.prefixCandidate(remainingIn: latticeInputData)
         let resolvedConversionCacheKey: ZenzResolvedConversionCacheKey? =
             if !requestRichCandidates,
@@ -517,6 +574,16 @@ extension Kana2Kanji {
         // Only reuse an evaluated prefix within this search. Prediction can evaluate the
         // same reading under a different constraint using the same model context.
         var previousEvaluationPrompt: String?
+        // [Hazkey Community Patch]
+        // モデルの制約を満たす候補を作れない場合に、最後に評価した候補のうちモデルが認めた先頭を次の入力へ引き継ぐ
+        // 制約を全て捨てると、長文では次の入力から先頭の評価をやり直し続ける
+        var lastEvaluatedCandidate: Candidate?
+        func makeGiveUpCache() -> ZenzaiCache {
+            makeCache(
+                constraint: PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen),
+                satisfyingCandidate: nil
+            ).givingUp(lastEvaluated: lastEvaluatedCandidate, constraint: constraint)
+        }
         while true {
             let start = Date()
             // 学習・ユーザ辞書・personalizationの影響がなく、入力と制約が完全一致する
@@ -539,6 +606,7 @@ extension Kana2Kanji {
             let cachedDraft = draftCacheKey.flatMap {
                 zenzaiMemoizationCache.cachedDraftConversion(for: $0)
             }
+            let prepareStartedAt = ZenzInferencePerf.shared.now()
             let preprocessedLattice: Lattice?
             if cachedDraft != nil {
                 preprocessedLattice = nil
@@ -554,6 +622,8 @@ extension Kana2Kanji {
                     dicdataStoreState: dicdataStoreState
                 )
             }
+            let prepareNanoseconds = ZenzInferencePerf.shared.elapsed(since: prepareStartedAt)
+            ZenzInferencePerf.shared.count { $0.latticePrepareNanoseconds &+= prepareNanoseconds }
             let draftResult: (result: LatticeNode, lattice: Lattice)
             let draftStartedAt = ZenzInferencePerf.shared.now()
             if let cachedDraft {
@@ -578,6 +648,7 @@ extension Kana2Kanji {
                     N_best: 2,
                     needTypoCorrection: false,
                     preprocessedLattice: preprocessedLattice,
+                    reusesForwardStates: true,
                     dicdataStoreState: dicdataStoreState
                 )
             } else {
@@ -618,7 +689,10 @@ extension Kana2Kanji {
                 // 初回のみ
                 lattice = draftResult.lattice
             }
+            let buildStartedAt = ZenzInferencePerf.shared.now()
             let candidates = draftResult.result.getCandidateData().map(self.processClauseCandidate)
+            let buildNanoseconds = ZenzInferencePerf.shared.elapsed(since: buildStartedAt)
+            ZenzInferencePerf.shared.count { $0.candidateBuildNanoseconds &+= buildNanoseconds }
             constructedCandidates.append(contentsOf: zip(draftResult.result.prevs, candidates))
             var best: (Int, Candidate)?
             for (i, cand) in candidates.enumerated() {
@@ -631,16 +705,12 @@ extension Kana2Kanji {
             draftIteration += 1
             guard var (index, candidate) = best else {
                 debug("best was not found!")
+                if !constraint.isEmpty {
+                    ZenzInferencePerf.shared.count { $0.constraintGiveUpCount += 1 }
+                }
                 // Emptyの場合
                 // 制約が満たせない場合は無視する
-                return (
-                    eosNode,
-                    lattice,
-                    makeCache(
-                        constraint: PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen),
-                        satisfyingCandidate: nil
-                    )
-                )
+                return (eosNode, lattice, makeGiveUpCache())
             }
 
             debug("Constrained draft modeling", -start.timeIntervalSinceNow)
@@ -666,19 +736,14 @@ extension Kana2Kanji {
                     // かな列が確定するまで評価を省略する。未評価のdraftは制約へ
                     // 昇格させず、現在の入力にも適用できた直前のLM承認候補だけを
                     // stable prefixとして引き継ぐ。
-                    let evaluatedCandidate = constraint.isEmpty
-                        ? nil
-                        : zenzaiCache?.evaluatedSatisfyingCandidate
+                    let cache = makeCache(constraint: constraint, satisfyingCandidate: nil)
                     return (
                         eosNode,
                         lattice,
-                        makeCache(
-                            constraint: constraint,
-                            satisfyingCandidate: evaluatedCandidate,
-                            evaluatedSatisfyingCandidate: evaluatedCandidate
-                        )
+                        constraint.isEmpty ? cache : cache.carryingEvaluatedCandidate(from: zenzaiCache)
                     )
                 }
+                let evaluationStartedAt = ZenzInferencePerf.shared.now()
                 let reviewResult = zenz.candidateEvaluate(
                     convertTarget: inputData.convertTarget,
                     convertTargetCursorPosition: zenzInputCursorPosition,
@@ -692,7 +757,12 @@ extension Kana2Kanji {
                     previousEvaluationPrompt: &previousEvaluationPrompt
                 )
                 inferenceLimit -= 1
-                ZenzInferencePerf.shared.count { $0.evaluationCount += 1 }
+                lastEvaluatedCandidate = candidate
+                let evaluationNanoseconds = ZenzInferencePerf.shared.elapsed(since: evaluationStartedAt)
+                ZenzInferencePerf.shared.count {
+                    $0.evaluationCount += 1
+                    $0.evaluationNanoseconds &+= evaluationNanoseconds
+                }
                 let nextAction = self.review(
                     candidateIndex: index,
                     candidates: candidates,
@@ -737,7 +807,10 @@ extension Kana2Kanji {
                                     $0.alternativeDraftCount += 1
                                     $0.draftNanoseconds &+= alternativeDraftNanoseconds
                                 }
+                                let alternativeBuildStartedAt = ZenzInferencePerf.shared.now()
                                 let candidates = draftResult.result.getCandidateData().map(self.processClauseCandidate)
+                                let alternativeBuildNanoseconds = ZenzInferencePerf.shared.elapsed(since: alternativeBuildStartedAt)
+                                ZenzInferencePerf.shared.count { $0.candidateBuildNanoseconds &+= alternativeBuildNanoseconds }
                                 let best: (Int, Candidate)? = candidates.enumerated().reduce(into: (Int, Candidate)?.none) { best, pair in
                                     if let (_, c) = best, pair.1.value > c.value {
                                         best = pair
@@ -791,6 +864,8 @@ extension Kana2Kanji {
                     } else {
                         return (eosNode, lattice, makeCache(constraint: constraint, satisfyingCandidate: nil))
                     }
+                case .giveUp:
+                    return (eosNode, lattice, makeGiveUpCache())
                 case .continue:
                     ZenzInferencePerf.shared.count { $0.redraftCount += 1 }
                     if !latticeIsComplete {
@@ -810,6 +885,8 @@ extension Kana2Kanji {
     private enum NextAction {
         case `return`(constraint: PrefixConstraint, alternativeConstraints: [CandidateEvaluationResult.AlternativeConstraint], satisfied: Bool)
         case `continue`
+        /// モデルの制約を満たす候補を作れないため、探索を打ち切る
+        case giveUp
         case `retry`(candidateIndex: Int)
     }
 
@@ -862,6 +939,32 @@ extension Kana2Kanji {
             && !candidate.data.contains(where: protection.protects)
     }
 
+    // [Hazkey Community Patch]
+    /// 評価した候補のうち、モデルの制約と表記が一致する先頭の語のみを残す
+    ///
+    /// - Parameters:
+    ///   - candidate: 最後に評価した候補
+    ///   - constraint: その評価でモデルが返した制約
+    /// - Returns: 制約と一致する先頭の語のみの候補 (1語も一致しない場合はnil)
+    static func acceptedPrefix(of candidate: Candidate, constraint: PrefixConstraint) -> Candidate? {
+        let fixedByteCount = min(constraint.fixedPrefix?.byteCount ?? 0, constraint.constraint.count)
+        let expected = Self.effectiveConstraintBytes(for: constraint, fixedByteCount: fixedByteCount)
+        var matchedCount = 0
+        let data = Array(candidate.data.prefix { item in
+            let segment = constraint.normalizesUnfixedConstraintForJinen
+                ? Self.normalizedComparisonSegment(prevTotal: matchedCount, word: item.word, fixedByteCount: fixedByteCount)
+                : Array(item.word.utf8)
+            guard expected.dropFirst(matchedCount).starts(with: segment) else { return false }
+            matchedCount += segment.count
+            return true
+        })
+        guard !data.isEmpty else { return nil }
+        var accepted = candidate
+        accepted.text = data.map(\.word).joined()
+        accepted.data = data
+        return accepted
+    }
+
     private func review(
         candidateIndex: Int,
         candidates: [Candidate],
@@ -905,11 +1008,8 @@ extension Kana2Kanji {
                 } else {
                     // それ以外の場合で同じ制約が2回連続で出てきたら諦める
                     debug("same constraint (fixRequired):", newConstraint)
-                    return .return(
-                        constraint: PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen),
-                        alternativeConstraints: [],
-                        satisfied: false
-                    )
+                    ZenzInferencePerf.shared.count { $0.constraintGiveUpCount += 1 }
+                    return .giveUp
                 }
             }
             // 制約が得られたので、更新する
@@ -955,11 +1055,8 @@ extension Kana2Kanji {
                 } else {
                     // それ以外の場合で同じ制約が2回連続で出てきたら諦める
                     debug("same constraint (wholeResult):", constraint)
-                    return .return(
-                        constraint: PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen),
-                        alternativeConstraints: [],
-                        satisfied: false
-                    )
+                    ZenzInferencePerf.shared.count { $0.constraintGiveUpCount += 1 }
+                    return .giveUp
                 }
             }
             // 制約が得られたので、更新する
