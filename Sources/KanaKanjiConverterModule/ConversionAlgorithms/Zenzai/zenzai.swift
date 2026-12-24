@@ -10,14 +10,16 @@ extension Kana2Kanji {
             constraint: PrefixConstraint,
             satisfyingCandidate: Candidate?,
             evaluatedSatisfyingCandidate: Candidate? = nil,
-            prefixCandidate: Candidate? = nil,
+            // [Hazkey Community Patch]
+            prefixCandidates: [Candidate] = [],
             lattice: Lattice? = nil
         ) {
             self.inputData = inputData
             self.prefixConstraint = constraint
             self.satisfyingCandidate = satisfyingCandidate
             self.evaluatedSatisfyingCandidate = evaluatedSatisfyingCandidate
-            self.prefixCandidate = prefixCandidate
+            // [Hazkey Community Patch]
+            self.prefixCandidates = prefixCandidates
             self.cachedLattice = lattice
             self.cachedLatticeInputData = lattice == nil ? nil : inputData
         }
@@ -27,7 +29,7 @@ extension Kana2Kanji {
             constraint: PrefixConstraint,
             satisfyingCandidate: Candidate?,
             evaluatedSatisfyingCandidate: Candidate?,
-            prefixCandidate: Candidate?,
+            prefixCandidates: [Candidate],
             cachedLattice: Lattice?,
             cachedLatticeInputData: ComposingText?,
             wordProtection: ZenzaiWordProtection
@@ -36,7 +38,7 @@ extension Kana2Kanji {
             self.prefixConstraint = constraint
             self.satisfyingCandidate = satisfyingCandidate
             self.evaluatedSatisfyingCandidate = evaluatedSatisfyingCandidate
-            self.prefixCandidate = prefixCandidate
+            self.prefixCandidates = prefixCandidates
             self.cachedLattice = cachedLattice
             self.cachedLatticeInputData = cachedLatticeInputData
             self.wordProtection = wordProtection
@@ -45,8 +47,15 @@ extension Kana2Kanji {
         private var prefixConstraint: PrefixConstraint
         private var satisfyingCandidate: Candidate?
         private(set) var evaluatedSatisfyingCandidate: Candidate?
-        /// 入力の先頭が決まっている候補。読みが入力の先頭に残っている間、表記を固定部分にする。
-        private(set) var prefixCandidate: Candidate?
+        // [Hazkey Community Patch]
+        /// 固定した候補の段
+        ///
+        /// 後ろほど長く、各段の読みと表記は次の段の先頭に一致する
+        private(set) var prefixCandidates: [Candidate]
+        /// 入力の先頭が決まっている候補 (最も長い段)。読みが入力の先頭に残っている間、表記を固定部分にする。
+        var prefixCandidate: Candidate? {
+            self.prefixCandidates.last
+        }
         private var inputData: ComposingText
         private var cachedLattice: Lattice?
         private var cachedLatticeInputData: ComposingText?
@@ -106,7 +115,8 @@ extension Kana2Kanji {
                 constraint: constraint,
                 satisfyingCandidate: satisfyingCandidate,
                 evaluatedSatisfyingCandidate: satisfyingCandidate,
-                prefixCandidate: self.prefixCandidate(remainingIn: newInputData),
+                // [Hazkey Community Patch]
+                prefixCandidates: self.prefixCandidates(remainingIn: newInputData),
                 cachedLattice: self.cachedLattice,
                 cachedLatticeInputData: self.cachedLatticeInputData,
                 wordProtection: self.wordProtection
@@ -115,13 +125,44 @@ extension Kana2Kanji {
 
         /// 先頭の候補を設定し、以降の変換で先頭の制約として使う。
         /// 直近のラティスは差分構築用に保持する。
+        ///
+        /// - Note: [Hazkey Community Patch]
+        ///   読みが新しい候補より短く、読みと表記が新しい候補の先頭に一致する段は残す
         func settingPrefixCandidate(_ candidate: Candidate) -> ZenzaiCache {
-            ZenzaiCache(
+            // [Hazkey Community Patch]
+            let reading = candidate.data.map(\.ruby).joined()
+            let surface = candidate.data.map(\.word).joined()
+            let earlierStages = self.prefixCandidates.filter {
+                let stageReading = $0.data.map(\.ruby).joined()
+                return stageReading.count < reading.count
+                    && reading.hasPrefix(stageReading)
+                    && surface.hasPrefix($0.data.map(\.word).joined())
+            }
+            return ZenzaiCache(
                 self.inputData,
                 constraint: self.prefixConstraint,
                 satisfyingCandidate: candidate,
                 evaluatedSatisfyingCandidate: candidate,
-                prefixCandidate: candidate,
+                prefixCandidates: earlierStages + [candidate],
+                cachedLattice: self.cachedLattice,
+                cachedLatticeInputData: self.cachedLatticeInputData,
+                wordProtection: self.wordProtection
+            )
+        }
+
+        // [Hazkey Community Patch]
+        /// 指定した段以外の固定と、外した表記を含み得る制約・評価済みの候補を捨てたコピーを返す
+        ///
+        /// 直近のラティスは差分構築用に保持する
+        ///
+        /// - Parameter keptStages: 残す段 (指定しない場合は全ての段を外す)
+        func removingPrefixCandidate(keeping keptStages: [Candidate] = []) -> ZenzaiCache {
+            ZenzaiCache(
+                self.inputData,
+                constraint: PrefixConstraint([]),
+                satisfyingCandidate: nil,
+                evaluatedSatisfyingCandidate: nil,
+                prefixCandidates: keptStages,
                 cachedLattice: self.cachedLattice,
                 cachedLatticeInputData: self.cachedLatticeInputData,
                 wordProtection: self.wordProtection
@@ -136,7 +177,8 @@ extension Kana2Kanji {
                 constraint: self.prefixConstraint,
                 satisfyingCandidate: self.satisfyingCandidate,
                 evaluatedSatisfyingCandidate: nil,
-                prefixCandidate: self.prefixCandidate,
+                // [Hazkey Community Patch]
+                prefixCandidates: self.prefixCandidates,
                 cachedLattice: self.cachedLattice,
                 cachedLatticeInputData: self.cachedLatticeInputData,
                 // [Hazkey Community Patch]
@@ -158,7 +200,8 @@ extension Kana2Kanji {
                 constraint: PrefixConstraint([]),
                 satisfyingCandidate: nil,
                 evaluatedSatisfyingCandidate: nil,
-                prefixCandidate: self.prefixCandidate,
+                // [Hazkey Community Patch]
+                prefixCandidates: self.prefixCandidates,
                 cachedLattice: nil,
                 cachedLatticeInputData: nil,
                 wordProtection: self.wordProtection
@@ -212,13 +255,17 @@ extension Kana2Kanji {
             )
         }
 
-        /// 先頭の候補の読みが入力の先頭にそのまま残っていればその候補。残っていなければ nil で、以降は引き継がない。
+        // [Hazkey Community Patch]
+        /// 固定した候補の段のうち、読みが入力の先頭にそのまま残っているものを返す
+        func prefixCandidates(remainingIn newInputData: ComposingText) -> [Candidate] {
+            let reading = newInputData.convertTarget.toKatakana()
+            return self.prefixCandidates.filter { reading.hasPrefix($0.data.map(\.ruby).joined()) }
+        }
+
+        /// 読みが入力の先頭にそのまま残っている最も長い段の候補。どの段も残っていなければ nil で、残っていない段は以降は引き継がない。
         func prefixCandidate(remainingIn newInputData: ComposingText) -> Candidate? {
-            guard let prefixCandidate,
-                  newInputData.convertTarget.toKatakana().hasPrefix(prefixCandidate.data.map(\.ruby).joined()) else {
-                return nil
-            }
-            return prefixCandidate
+            // [Hazkey Community Patch]
+            self.prefixCandidates(remainingIn: newInputData).last
         }
 
         /// 先頭の候補の読みが入力の先頭にそのまま残っている間、その表記を固定部分にする。
@@ -490,7 +537,8 @@ extension Kana2Kanji {
         ) ?? PrefixConstraint([], normalizesUnfixedConstraintForJinen: isJinen)
         let constraintNanoseconds = ZenzInferencePerf.shared.elapsed(since: constraintStartedAt)
         ZenzInferencePerf.shared.count { $0.constraintNanoseconds &+= constraintNanoseconds }
-        let prefixCandidate = zenzaiCache?.prefixCandidate(remainingIn: latticeInputData)
+        // [Hazkey Community Patch]
+        let prefixCandidates = zenzaiCache?.prefixCandidates(remainingIn: latticeInputData) ?? []
         let resolvedConversionCacheKey: ZenzResolvedConversionCacheKey? =
             if !requestRichCandidates,
                personalizationMode == nil,
@@ -558,7 +606,8 @@ extension Kana2Kanji {
                 constraint: constraint,
                 satisfyingCandidate: satisfyingCandidate,
                 evaluatedSatisfyingCandidate: evaluatedSatisfyingCandidate,
-                prefixCandidate: prefixCandidate,
+                // [Hazkey Community Patch]
+                prefixCandidates: prefixCandidates,
                 lattice: latticeIsComplete ? lattice : nil
             )
             // [Hazkey Community Patch]

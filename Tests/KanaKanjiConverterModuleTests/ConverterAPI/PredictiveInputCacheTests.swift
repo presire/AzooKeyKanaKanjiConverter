@@ -4,13 +4,14 @@ import SwiftUtils
 import XCTest
 
 final class PredictiveInputCacheTests: XCTestCase {
-    private func makeCandidate(text: String) -> Candidate {
-        Candidate(
+    private func makeCandidate(text: String, reading: String? = nil) -> Candidate {
+        let reading = reading ?? text
+        return Candidate(
             text: text,
             value: 0,
-            composingCount: .surfaceCount(text.count),
+            composingCount: .surfaceCount(reading.count),
             lastMid: MIDData.一般.mid,
-            data: [.init(word: text, ruby: text.toKatakana(), cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: 0)]
+            data: [.init(word: text, ruby: reading.toKatakana(), cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: 0)]
         )
     }
 
@@ -58,6 +59,114 @@ final class PredictiveInputCacheTests: XCTestCase {
         XCTAssertEqual(composingText.convertTarget, original.convertTarget)
         XCTAssertEqual(composingText.convertTargetCursorPosition, original.convertTargetCursorPosition)
         XCTAssertEqual(composingText.input.map(\.piece), original.input.map(\.piece))
+    }
+
+    func testAcceptPredictionCandidateAcceptsReadingWithinInput() {
+        let cases: [(input: String, cursorOffset: Int, candidate: String, target: String)] = [
+            ("kaigi", 0, "かいぎ", "かいぎ"),
+            ("kaigisitu", 0, "かいぎ", "かいぎしつ"),
+            ("kaigisitu", -2, "かいぎ", "かいぎしつ"),
+            ("kaigis", 0, "かいぎ", "かいぎs"),
+        ]
+        for testCase in cases {
+            let converter = KanaKanjiConverter.withoutDictionary()
+            var composingText = ComposingText()
+            composingText.insertAtCursorPosition(testCase.input, inputStyle: .roman2kana)
+            _ = composingText.moveCursorFromCursorPosition(count: testCase.cursorOffset)
+
+            XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: testCase.candidate), composingText: &composingText))
+            XCTAssertEqual(composingText.convertTarget, testCase.target)
+            XCTAssertTrue(composingText.isAtEndIndex)
+            XCTAssertEqual(converter.acceptedPrefixCandidate(for: composingText)?.text, testCase.candidate)
+        }
+    }
+
+    func testAcceptPredictionCandidateRejectsPendingRomanInCandidate() {
+        let converter = KanaKanjiConverter.withoutDictionary()
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition("kaigis", inputStyle: .roman2kana)
+
+        XCTAssertFalse(converter.acceptPredictionCandidate(self.makeCandidate(text: "かいぎs"), composingText: &composingText))
+        XCTAssertEqual(composingText.convertTarget, "かいぎs")
+        XCTAssertNil(converter.acceptedPrefixCandidate(for: composingText))
+    }
+
+    func testAcceptPredictionCandidateRejectsLongerCandidateInMiddleWithoutMutation() {
+        let converter = KanaKanjiConverter.withoutDictionary()
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition("ありが", inputStyle: .direct)
+        _ = composingText.moveCursorFromCursorPosition(count: -1)
+        let original = composingText
+
+        XCTAssertFalse(converter.acceptPredictionCandidate(self.makeCandidate(text: "ありがとう"), composingText: &composingText))
+        XCTAssertEqual(composingText.convertTargetCursorPosition, original.convertTargetCursorPosition)
+        XCTAssertEqual(composingText.input.map(\.piece), original.input.map(\.piece))
+        XCTAssertNil(converter.acceptedPrefixCandidate(for: composingText))
+    }
+
+    func testAcceptedPrefixIsReleasedByEditOrExplicitClear() {
+        let converter = KanaKanjiConverter.withoutDictionary()
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition("かいぎ", inputStyle: .direct)
+        XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: "かいぎ"), composingText: &composingText))
+
+        var edited = composingText
+        edited.deleteBackwardFromCursorPosition(count: 1)
+        XCTAssertNil(converter.acceptedPrefixCandidate(for: edited))
+
+        converter.clearAcceptedPrefix()
+        XCTAssertNil(converter.acceptedPrefixCandidate(for: composingText))
+        XCTAssertEqual(composingText.convertTarget, "かいぎ")
+    }
+
+    // [Hazkey Community Patch]
+    func testRemoveLastAcceptedPrefixReturnsToEarlierStage() {
+        let converter = KanaKanjiConverter.withoutDictionary()
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition("かいぎ", inputStyle: .direct)
+        XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: "会議", reading: "かいぎ"), composingText: &composingText))
+        composingText.insertAtCursorPosition("しつ", inputStyle: .direct)
+        XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: "会議室", reading: "かいぎしつ"), composingText: &composingText))
+
+        converter.removeLastAcceptedPrefix()
+        XCTAssertEqual(converter.acceptedPrefixCandidate(for: composingText)?.text, "会議")
+        XCTAssertEqual(composingText.convertTarget, "かいぎしつ")
+        converter.removeLastAcceptedPrefix()
+        XCTAssertNil(converter.acceptedPrefixCandidate(for: composingText))
+    }
+
+    // [Hazkey Community Patch]
+    func testReleasedAcceptedPrefixStageDoesNotReviveByRetyping() {
+        let converter = KanaKanjiConverter.withoutDictionary()
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition("かいぎ", inputStyle: .direct)
+        XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: "会議", reading: "かいぎ"), composingText: &composingText))
+        composingText.insertAtCursorPosition("しつ", inputStyle: .direct)
+        XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: "会議室", reading: "かいぎしつ"), composingText: &composingText))
+
+        composingText.deleteBackwardFromCursorPosition(count: 1)
+        converter.releaseAcceptedPrefixes(notRemainingIn: composingText)
+        composingText.insertAtCursorPosition("つ", inputStyle: .direct)
+
+        XCTAssertEqual(converter.acceptedPrefixCandidate(for: composingText)?.text, "会議")
+    }
+
+    // [Hazkey Community Patch]
+    func testAcceptPredictionCandidateDropsIncompatibleEarlierStage() {
+        let cases: [(label: String, text: String, reading: String)] = [
+            ("同じ読みは置き換える", "会議", "かいぎ"),
+            ("表記が食い違う段は捨てる", "懐疑的", "かいぎてき"),
+        ]
+        for testCase in cases {
+            let converter = KanaKanjiConverter.withoutDictionary()
+            var composingText = ComposingText()
+            composingText.insertAtCursorPosition(testCase.reading, inputStyle: .direct)
+            XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: "かいぎ"), composingText: &composingText))
+            XCTAssertTrue(converter.acceptPredictionCandidate(self.makeCandidate(text: testCase.text, reading: testCase.reading), composingText: &composingText))
+
+            converter.removeLastAcceptedPrefix()
+            XCTAssertNil(converter.acceptedPrefixCandidate(for: composingText), testCase.label)
+        }
     }
 
     func testRemainingPredictionReturnsUnconsumedSuffix() {

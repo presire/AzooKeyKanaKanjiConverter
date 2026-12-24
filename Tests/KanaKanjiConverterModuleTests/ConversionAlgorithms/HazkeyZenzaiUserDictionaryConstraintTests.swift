@@ -129,6 +129,47 @@ final class HazkeyZenzaiUserDictionaryConstraintTests: XCTestCase {
         }
     }
 
+    func testRemovingPrefixCandidateDropsConstraintAndCandidate() {
+        let candidate = Self.candidate(evaluated: "ゆうきを", elements: [
+            Self.element("結城", "ユウキ"), Self.element("を", "ヲ"),
+        ])
+        let released = Self.cache(evaluated: "ゆうきを", candidate: candidate)
+            .settingPrefixCandidate(candidate)
+            .removingPrefixCandidate()
+        for reading in ["ゆうきを", "ゆうきをだ"] {
+            let text = Self.composingText(reading)
+            let constraint = released.getNewConstraint(for: text, userDictionary: [])
+            XCTAssertEqual(constraint.constraint, [])
+            XCTAssertNil(constraint.fixedPrefix)
+            XCTAssertNil(released.prefixCandidate(remainingIn: text))
+        }
+    }
+
+    /// キャッシュを作り直しても固定した段を引き継ぎ、外した段の表記は制約に残さない
+    func testRebuiltCachesKeepAcceptedPrefixStages() {
+        let shorter = Self.candidate(evaluated: "かいぎ", elements: [Self.element("会議", "カイギ")])
+        let longer = Self.candidate(evaluated: "かいぎしつ", elements: [Self.element("会議", "カイギ"), Self.element("室", "シツ")])
+        let pinned = Self.cache(evaluated: "かいぎ", candidate: shorter)
+            .settingPrefixCandidate(shorter)
+            .settingPrefixCandidate(longer)
+        let text = Self.composingText("かいぎしつで")
+        let caches: [(label: String, cache: Kana2Kanji.ZenzaiCache)] = [
+            ("updatingResult", pinned.updatingResult(for: text, constraint: .init([]), satisfyingCandidate: longer)),
+            ("forDifferentHistory", pinned.forDifferentHistory()),
+            ("keepingOnlyAcceptedPrefix", pinned.keepingOnlyAcceptedPrefix()),
+            ("adoptingWordProtection", pinned.adoptingWordProtection(.init(learnedWords: [.init(ruby: "カイギ", word: "会議")]))),
+            ("givingUp", pinned.givingUp(lastEvaluated: nil, constraint: .init([]))),
+        ]
+        for (label, cache) in caches {
+            XCTAssertEqual(cache.prefixCandidates.map(\.text), ["会議", "会議室"], label)
+        }
+
+        let released = pinned.removingPrefixCandidate(keeping: [shorter])
+        let constraint = released.getNewConstraint(for: text, userDictionary: [])
+        XCTAssertEqual(constraint.constraint, Array("会議".utf8))
+        XCTAssertEqual(constraint.fixedPrefix, .init(byteCount: "会議".utf8.count, rubyCount: 3))
+    }
+
     func testGetReplaceableConstraintStopsAtFirstMismatchedSegment() {
         let cache = Self.cache(evaluated: "あい", candidate: [("A", "ア"), ("B", "イ")])
         let constraint = cache.getNewConstraint(for: Self.composingText("い"), userDictionary: [])

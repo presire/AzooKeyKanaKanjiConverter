@@ -768,39 +768,48 @@ public final class KanaKanjiConverter {
         }
     }
 
-    /// 予測候補を未確定入力に受け入れる。
-    /// 候補の残りの読みを入力へ追加し、以降の変換と予測を受け入れた表記で始まるものに制約する。
+    /// 候補を未確定入力に受け入れる。
+    /// 候補の方が長い場合は残りの読みを入力へ追加し、以降の変換と予測を受け入れた表記で始まるものに制約する。
     /// - Parameters:
-    ///   - candidate: 受け入れる予測候補。`ConversionResult.predictionResults` の要素を渡す。
+    ///   - candidate: 受け入れる候補。`ConversionResult` の変換候補か予測候補を渡す。
     ///   - composingText: 候補を受け入れる未確定入力。
     /// - Returns: 候補が現在の入力に適用でき、入力と制約を更新した場合は `true`。それ以外は `false`。
     /// - Note:
     ///   この関数は候補の再計算を行わない。更新後の `composingText` を使って `requestCandidates(_:options:)` を呼び出すこと。
     ///   受け入れた表記による先頭の制約は Zenzai の変換でだけ使われる。
+    /// - Note: [Hazkey Community Patch]
+    ///   読みが入力に収まる候補も受け入れ、打ちかけのローマ字は入力に残し、カーソルは末尾へ移動する
+    ///   読みが入力より長い候補は、カーソルが途中にある場合と、打ちかけのローマ字を英字のまま含む場合は受け入れない
+    ///
+    ///   受け入れた候補は段として重ねて保持し、読みがより短く、読みと表記が新しい候補の先頭に一致する段を残す
     @discardableResult
     public func acceptPredictionCandidate(_ candidate: Candidate, composingText: inout ComposingText) -> Bool {
-        guard !composingText.isEmpty, composingText.isAtEndIndex else {
+        // [Hazkey Community Patch]
+        // 固定が残っているかの判定 (ZenzaiCache.prefixCandidate(remainingIn:)) と同じ形の読みで比較する
+        let candidateRuby = candidate.data.map(\.ruby).joined()
+        guard !composingText.isEmpty, !candidateRuby.isEmpty else {
             return false
         }
-        let candidateRuby = candidate.data.map(\.ruby).joined().toHiragana()
-        guard !candidateRuby.isEmpty else {
-            return false
-        }
-        let inputStyle = composingText.input.last?.inputStyle ?? .direct
+        var accepted = composingText
+        _ = accepted.moveCursorFromCursorPosition(count: accepted.convertTarget.count)
         let source = self.converter.resolvePredictiveInputSource(
-            composingText: composingText,
-            inputStyle: inputStyle
+            composingText: accepted,
+            inputStyle: accepted.input.last?.inputStyle ?? .direct
         )
-        let currentRuby = source.baseConvertTarget.toHiragana()
-        guard candidateRuby.hasPrefix(currentRuby), candidateRuby.count > currentRuby.count else {
-            return false
+        let currentRuby = source.baseConvertTarget.toKatakana()
+        if !currentRuby.hasPrefix(candidateRuby) {
+            let includesPendingInput = source.droppedSuffixCount > 0
+                && candidateRuby.hasPrefix(accepted.convertTarget.toKatakana())
+            guard composingText.isAtEndIndex, !includesPendingInput, candidateRuby.hasPrefix(currentRuby) else {
+                return false
+            }
+            if source.droppedSuffixCount > 0 {
+                accepted.deleteBackwardFromCursorPosition(count: source.droppedSuffixCount)
+            }
+            let remainingRuby = String(candidateRuby.dropFirst(currentRuby.count)).toHiragana()
+            accepted.insertAtCursorPosition(remainingRuby, inputStyle: .direct)
         }
-        let remainingRuby = String(candidateRuby.dropFirst(currentRuby.count))
-
-        if source.droppedSuffixCount > 0 {
-            composingText.deleteBackwardFromCursorPosition(count: source.droppedSuffixCount)
-        }
-        composingText.insertAtCursorPosition(remainingRuby, inputStyle: .direct)
+        composingText = accepted
 
         // 前のキー入力の予測は先頭を決める前の文脈のものなので捨てる
         self.invalidateStablePredictionCandidateCache()
@@ -811,10 +820,62 @@ public final class KanaKanjiConverter {
                     constraint: .init([]),
                     satisfyingCandidate: candidate,
                     evaluatedSatisfyingCandidate: candidate,
-                    prefixCandidate: candidate
+                    prefixCandidates: [candidate]
                 )
         }
         return true
+    }
+
+    // [Hazkey Community Patch]
+    /// 受け入れた候補の段のうち、読みが入力の先頭に残っている最も長いものを返す
+    ///
+    /// カーソル位置は考慮しないため、カーソルまでを変換する場合はカーソルまでの入力を渡す
+    ///
+    /// - Parameter composingText: 現在の未確定入力
+    /// - Returns: 受け入れた候補が無い場合や、読みが先頭に残っていない場合は`nil`
+    public func acceptedPrefixCandidate(for composingText: ComposingText) -> Candidate? {
+        self.currentSessionState.zenzaiCache?.prefixCandidate(remainingIn: composingText)
+    }
+
+    // [Hazkey Community Patch]
+    /// 受け入れた候補による先頭の制約を全ての段で解除する
+    ///
+    /// 未確定入力は変更しない
+    public func clearAcceptedPrefix() {
+        guard self.currentSessionState.zenzaiCache?.prefixCandidate != nil else { return }
+        self.keepAcceptedPrefixStages([])
+    }
+
+    // [Hazkey Community Patch]
+    /// 最後に受け入れた段を1つだけ解除する
+    ///
+    /// 前の段があればその固定に戻り、未確定入力は変更しない
+    public func removeLastAcceptedPrefix() {
+        guard let stages = self.currentSessionState.zenzaiCache?.prefixCandidates, !stages.isEmpty else { return }
+        self.keepAcceptedPrefixStages(Array(stages.dropLast()))
+    }
+
+    // [Hazkey Community Patch]
+    /// 読みが入力の先頭に残っていない段を解除する
+    ///
+    /// 外す段が無い場合は何もしない
+    ///
+    /// - Parameter composingText: 現在の未確定入力
+    public func releaseAcceptedPrefixes(notRemainingIn composingText: ComposingText) {
+        guard let cache = self.currentSessionState.zenzaiCache else { return }
+        let remaining = cache.prefixCandidates(remainingIn: composingText)
+        guard remaining.count < cache.prefixCandidates.count else { return }
+        self.keepAcceptedPrefixStages(remaining)
+    }
+
+    // [Hazkey Community Patch]
+    // 外した段の表記が予測のキャッシュに残ると残りの段の固定を通り抜けるため、予測のキャッシュも捨てる
+    private func keepAcceptedPrefixStages(_ stages: [Candidate]) {
+        self.invalidateStablePredictionCandidateCache()
+        self.invalidatePredictiveInputCache()
+        self.updateCurrentSessionState {
+            $0.zenzaiCache = $0.zenzaiCache?.removingPrefixCandidate(keeping: stages)
+        }
     }
 
     /// 確定操作後、学習メモリをアップデートする関数。
@@ -1355,6 +1416,61 @@ public final class KanaKanjiConverter {
         candidate.parseTemplate()
     }
 
+    // [Hazkey Community Patch]
+    // 固定の表記に、残りの読みの先頭から始まる語と残りの読み全体のかな表記をつないだ候補を作る
+    private func candidatesFollowingPinnedPrefix(_ pinned: Candidate, inputData: ComposingText, lattice: Lattice, options: ConvertRequestOptions, seenCandidates: Set<String>) -> [Candidate] {
+        let pinnedCount = pinned.data.reduce(0) { $0 + $1.ruby.count }
+        // Latticeの添字は範囲外でトラップするため、残りの読みがある時のみ進む
+        guard 0 < pinnedCount, pinnedCount < inputData.convertTarget.count else {
+            return []
+        }
+        let indexMap = LatticeDualIndexMap(inputData)
+        let wordsStarting = { (surfaceIndex: Int) -> [Candidate] in
+            // 入力の添字で始まるノードは誤り訂正の語で、指定した位置の読みから始まらないため使用しない
+            var nodes = lattice[index: indexMap.dualIndex(for: .surface(surfaceIndex))].filter {
+                if case .surface = $0.range.startIndex { true } else { false }
+            }
+            // Zenzaiのメモ化キャッシュから復元したラティスは先頭の列しか持たないため、辞書を引く
+            if nodes.isEmpty {
+                nodes = self.converter.dicdataStore.lookupDicdata(composingText: inputData, surfaceRange: (surfaceIndex, nil), needTypoCorrection: false, state: self.dicdataStoreState)
+            }
+            return nodes.map {
+                Candidate(text: $0.data.word, value: $0.data.value(), composingCount: $0.range.count, lastMid: $0.data.mid, data: [$0.data])
+            }
+        }
+        var following = wordsStarting(pinnedCount)
+        // 空白は1語のノードになり、続きの語とつながらないため、空白の次から始まる語も空白を挟んで加える
+        let spaces = String(inputData.convertTarget.dropFirst(pinnedCount).prefix(while: \.isWhitespace))
+        if !spaces.isEmpty, pinnedCount + spaces.count < inputData.convertTarget.count {
+            let element = DicdataElement(ruby: spaces, cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: -14)
+            let spacePart = Candidate(text: spaces, value: element.value(), composingCount: .surfaceCount(spaces.count), lastMid: element.mid, data: [element])
+            following += wordsStarting(pinnedCount + spaces.count).map { self.converter.mergeCandidates(spacePart, $0) }
+        }
+        let pinnedPart = Candidate(
+            text: self.prefixText(of: pinned),
+            value: pinned.value,
+            composingCount: .surfaceCount(pinnedCount),
+            lastMid: pinned.lastMid,
+            data: pinned.data,
+            isLearningTarget: pinned.isLearningTarget
+        )
+        let join = { (following: Candidate) -> Candidate in
+            var candidate = self.converter.mergeCandidates(pinnedPart, following)
+            candidate.isLearningTarget = pinnedPart.isLearningTarget && following.isLearningTarget
+            return candidate
+        }
+        let words = self.getUniqueCandidate(
+            following.map(join),
+            seenCandidates: seenCandidates
+        ).sorted {
+            $0.rubyCount == $1.rubyCount ? $0.value > $1.value : $0.rubyCount > $1.rubyCount
+        }
+        var remaining = inputData
+        remaining.prefixComplete(composingCount: .surfaceCount(pinnedCount))
+        let kana = self.getAdditionalCandidate(remaining, options: options).map(join)
+        return self.getUniqueCandidate(words + kana, seenCandidates: seenCandidates)
+    }
+
     /// ラティスを処理し変換候補の形にまとめる関数
     /// - Parameters:
     ///   - inputData: 変換対象のInputData。
@@ -1627,6 +1743,7 @@ public final class KanaKanjiConverter {
             self.updateStablePredictionCandidateCache(inputData: inputData, inputStyle: inputStyle, candidates: predictionResults)
         }
 
+        let lattice = result.lattice
         var result = consume fullCandidates
         // 3番目までに最低でも1つ、（誤り訂正ではなく）入力に完全一致する候補が入るようにする
         let checkRuby: (Candidate) -> Bool = {$0.data.reduce(into: "") {$0 += $1.ruby} == inputData.convertTarget.toKatakana()}
@@ -1644,6 +1761,13 @@ public final class KanaKanjiConverter {
 
         result.append(contentsOf: consume firstClauseCandidates)
         result.append(contentsOf: consume wordCandidates)
+
+        // [Hazkey Community Patch]
+        // 固定の読みが残っている間は、固定の表記に残りの読みの語とかな表記を続けた候補を末尾に加える
+        if prefixCandidate != nil, let pinned = self.currentSessionState.zenzaiCache?.prefixCandidate(remainingIn: inputData) {
+            let existingTexts = result.mapSet { $0.text }
+            result.append(contentsOf: self.candidatesFollowingPinnedPrefix(pinned, inputData: inputData, lattice: lattice, options: options, seenCandidates: existingTexts))
+        }
 
         result = self.candidates(consume result, matchingPrefix: prefixText)
         predictionResults = self.candidates(consume predictionResults, matchingPrefix: prefixText)
