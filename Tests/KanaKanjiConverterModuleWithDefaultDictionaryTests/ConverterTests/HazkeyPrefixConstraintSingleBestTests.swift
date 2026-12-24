@@ -70,4 +70,31 @@ final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
         XCTAssertTrue(one.allSatisfy { $0.text.hasPrefix(constraint) }, "候補: \(one.map(\.text))")
         XCTAssertEqual(self.best(one)?.text, self.best(three)?.text)
     }
+
+    /// 制約が空なら、N_best 1 の最良経路の評価値は、制約なしの探索と同じ
+    ///
+    /// ローマ字入力では、入力の位置と表記の位置から始まるノードが混在する
+    func testEmptyConstraintFindsSameBestValueAsUnconstrainedSearch() {
+        let dicdataStore = DicdataStore.withDefaultDictionary()
+        let state = dicdataStore.prepareState()
+        let kanaKanji = Kana2Kanji(dicdataStore: dicdataStore)
+        for keys in ["kyouhaiitenkidesune", "watashihagakkouheittekimasita", "sinnkannsenndetoukyouniikimasu"] {
+            var composingText = ComposingText()
+            composingText.insertAtCursorPosition(keys, inputStyle: .roman2kana)
+            let expected = kanaKanji.kana2lattice_all(
+                composingText,
+                N_best: 1,
+                needTypoCorrection: false,
+                dicdataStoreState: state
+            ).result.prevs.map(\.totalValue).max()
+            let actual = kanaKanji.kana2lattice_all_with_prefix_constraint(
+                composingText,
+                N_best: 1,
+                constraint: Kana2Kanji.PrefixConstraint([]),
+                dicdataStoreState: state
+            ).result.prevs.map(\.totalValue).max()
+            XCTAssertNotNil(expected, keys)
+            XCTAssertEqual(actual, expected, keys)
+        }
+    }
 }

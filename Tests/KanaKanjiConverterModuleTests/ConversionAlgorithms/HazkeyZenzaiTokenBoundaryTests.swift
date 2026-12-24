@@ -4,6 +4,7 @@ import XCTest
 /// Zenzaiの候補評価で、予測トークンと候補のトークンの区切りだけが食い違う場合の判定を検証する
 ///
 /// 実モデルは使わず、ZenzCandidateEvaluator.argmaxPieceAlignment(candidateRemainder:candidatePiece:maxPiece:) を直接検証する
+/// 長い候補の先頭のみを先に評価する範囲 (headEvaluationEnd) も検証する
 final class HazkeyZenzaiTokenBoundaryTests: XCTestCase {
     private func alignment(remainder: String, candidate: String, max: [UInt8]) -> ZenzCandidateEvaluator.ArgmaxPieceAlignment {
         ZenzCandidateEvaluator.argmaxPieceAlignment(
@@ -34,5 +35,11 @@ final class HazkeyZenzaiTokenBoundaryTests: XCTestCase {
     func testByteFallbackPredictionIsMismatch() {
         let bytes = Array("短期".utf8)
         XCTAssertEqual(alignment(remainder: "短期", candidate: "短期", max: [bytes[0]]), .mismatch)
+    }
+
+    /// 残りが32トークンを超える時のみ、先頭の4トークンを先に評価する
+    func testLongCandidateEvaluatesHeadFirst() {
+        XCTAssertEqual(ZenzCandidateEvaluator.headEvaluationEnd(logitsStartIndex: 100, lastTokenIndex: 132), 132)
+        XCTAssertEqual(ZenzCandidateEvaluator.headEvaluationEnd(logitsStartIndex: 100, lastTokenIndex: 133), 104)
     }
 }

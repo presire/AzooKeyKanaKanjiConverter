@@ -2,6 +2,32 @@ import Algorithms
 import Foundation
 import SwiftUtils
 
+// [Hazkey Community Patch]
+/// 同じ位置から始まるノードの、接続の比較に必要な値を並べた表
+///
+/// 接続の大半は評価値の比較で捨てられるため、ノードの参照カウントを操作せずに比較できるようにする
+///
+/// 表の作成後は、ノードの `prevs` の先頭と `bestValues` を同時に更新すること
+private final class SingleBestTargets {
+    let nodes: [LatticeNode]
+    let lcids: UnsafeMutableBufferPointer<Int>
+    /// 各ノードの `prevs` の先頭の評価値。`prevs` が空のノードはNaN (どの値との比較も偽になる)
+    let bestValues: UnsafeMutableBufferPointer<PValue>
+
+    init(_ nodes: [LatticeNode]) {
+        self.nodes = nodes
+        self.lcids = .allocate(capacity: nodes.count)
+        self.bestValues = .allocate(capacity: nodes.count)
+        _ = self.lcids.initialize(from: nodes.lazy.map(\.data.lcid))
+        _ = self.bestValues.initialize(from: nodes.lazy.map { $0.prevs.first?.totalValue ?? .nan })
+    }
+
+    deinit {
+        self.lcids.deallocate()
+        self.bestValues.deallocate()
+    }
+}
+
 extension Kana2Kanji {
     // [Hazkey Community Patch]
     /// UTF-8バイト列をNFKC正規化後のUTF-8バイト列へ変換する
@@ -613,6 +639,10 @@ extension Kana2Kanji {
         // 学習語の制約免除を外して再試行するとき (ignoreMemoryAndUserDictionary) は学習語にも制約をかける。ユーザ辞書の語は従来どおりモデル由来の制約を免除する (固定表記は掛ける)。
         // 上流は再試行で全ノードの制約を外しており、同じ学習語が再び選ばれていた。
         let constraintExemptMetadata: DicdataElementMetadata = constraint.ignoreMemoryAndUserDictionary ? [.isFromUserDictionary] : [.isLearned, .isFromUserDictionary]
+        // [Hazkey Community Patch]
+        // N_best: 1 の接続先の表。その位置へ最初に接続する時に作成する
+        var inputTargets = [SingleBestTargets?](repeating: nil, count: inputCount)
+        var surfaceTargets = [SingleBestTargets?](repeating: nil, count: surfaceCount)
         // 「i文字目から始まるnodes」に対して
         for (isHead, nodeArray) in lattice.indexedNodes(indices: latticeIndices) {
             // それぞれのnodeに対して
@@ -665,67 +695,84 @@ extension Kana2Kanji {
                     }
 
                     let ccLatter = self.dicdataStore.getCCLatter(node.data.rcid)
-                    for nextNode in lattice[index: nextIndex] {
-                        let newValue = value + ccLatter.get(nextNode.data.lcid)
-                        if let current = nextNode.prevs.first,
-                           current.totalValue >= newValue {
+                    // [Hazkey Community Patch]
+                    // 評価値で負ける接続は、ノードに触れずに表の値のみで捨てる (比較の順と結果は変えない)
+                    if let index = nextIndex.inputIndex, inputTargets[index] == nil {
+                        inputTargets[index] = SingleBestTargets(lattice[index: .inputIndex(index)].inputIndexedNodes)
+                    }
+                    if let index = nextIndex.surfaceIndex, surfaceTargets[index] == nil {
+                        surfaceTargets[index] = SingleBestTargets(lattice[index: .surfaceIndex(index)].surfaceIndexedNodes)
+                    }
+                    for pass in 0 ..< 2 {
+                        guard let targets = pass == 1
+                            ? nextIndex.surfaceIndex.flatMap({ surfaceTargets[$0] })
+                            : nextIndex.inputIndex.flatMap({ inputTargets[$0] }) else {
                             continue
                         }
-                        if nextNode.data.metadata.isDisjoint(with: constraintExemptMetadata) {
-                            guard matchState.matched
-                                == min(matchState.total, constraintLength) else {
+                        for k in targets.nodes.indices {
+                            let newValue = value + ccLatter.get(targets.lcids[k])
+                            if targets.bestValues[k] >= newValue {
                                 continue
                             }
-                            let (matched, mismatch, nextLength) = self.extendMatched(
-                                matched: matchState.matched,
-                                previousTotal: matchState.total,
-                                nextWord: nextNode.data.word,
-                                nextNode: nextNode,
-                                constraintBytes: constraintBytes,
-                                normalizesUnfixedForJinen: normalizesUnfixedForJinen,
-                                fixedByteCount: fixedByteCount,
-                                segmentCache: &jinenSegmentCache
-                            )
-                            if mismatch {
-                                continue
-                            }
-                            let newTotal = matchState.total + nextLength
-                            // [Hazkey Community Patch] 末尾ノードでは制約との完全一致を許す。末尾でない経路は厳密なprefixのままにする。
-                            let isFinalNextNode = indexMap.dualIndex(for: nextNode.range.endIndex).surfaceIndex == surfaceCount
-                            let isCompatible = if constraint.hasEOS {
-                                matched == newTotal && (newTotal < constraintLength || (newTotal == constraintLength && isFinalNextNode))
+                            let nextNode = targets.nodes[k]
+                            if nextNode.data.metadata.isDisjoint(with: constraintExemptMetadata) {
+                                guard matchState.matched
+                                    == min(matchState.total, constraintLength) else {
+                                    continue
+                                }
+                                let (matched, mismatch, nextLength) = self.extendMatched(
+                                    matched: matchState.matched,
+                                    previousTotal: matchState.total,
+                                    nextWord: nextNode.data.word,
+                                    nextNode: nextNode,
+                                    constraintBytes: constraintBytes,
+                                    normalizesUnfixedForJinen: normalizesUnfixedForJinen,
+                                    fixedByteCount: fixedByteCount,
+                                    segmentCache: &jinenSegmentCache
+                                )
+                                if mismatch {
+                                    continue
+                                }
+                                let newTotal = matchState.total + nextLength
+                                // [Hazkey Community Patch]
+                                // 末尾ノードでは制約との完全一致を許す。末尾でない経路は厳密なprefixのままにする。
+                                let isFinalNextNode = indexMap.dualIndex(for: nextNode.range.endIndex).surfaceIndex == surfaceCount
+                                let isCompatible = if constraint.hasEOS {
+                                    matched == newTotal && (newTotal < constraintLength || (newTotal == constraintLength && isFinalNextNode))
+                                } else {
+                                    matched == constraintLength
+                                        || (newTotal <= constraintLength && matched == newTotal)
+                                }
+                                guard isCompatible else {
+                                    continue
+                                }
                             } else {
-                                matched == constraintLength
-                                    || (newTotal <= constraintLength && matched == newTotal)
+                                let (matched, _, nextLength) = self.extendMatched(
+                                    matched: matchState.matched,
+                                    previousTotal: matchState.total,
+                                    nextWord: nextNode.data.word,
+                                    nextNode: nextNode,
+                                    constraintBytes: constraintBytes,
+                                    normalizesUnfixedForJinen: normalizesUnfixedForJinen,
+                                    fixedByteCount: fixedByteCount,
+                                    segmentCache: &jinenSegmentCache
+                                )
+                                let newTotal = matchState.total + nextLength
+                                guard self.matchesFixedPrefix(matched: matched, total: newTotal, fixedByteCount: fixedByteCount) else {
+                                    continue
+                                }
                             }
-                            guard isCompatible else {
-                                continue
-                            }
-                        } else {
-                            let (matched, _, nextLength) = self.extendMatched(
-                                matched: matchState.matched,
-                                previousTotal: matchState.total,
-                                nextWord: nextNode.data.word,
-                                nextNode: nextNode,
-                                constraintBytes: constraintBytes,
-                                normalizesUnfixedForJinen: normalizesUnfixedForJinen,
-                                fixedByteCount: fixedByteCount,
-                                segmentCache: &jinenSegmentCache
+                            let newNode = node.getRegisteredNode(
+                                0,
+                                value: newValue,
+                                constraintState: matchState
                             )
-                            let newTotal = matchState.total + nextLength
-                            guard self.matchesFixedPrefix(matched: matched, total: newTotal, fixedByteCount: fixedByteCount) else {
-                                continue
+                            if nextNode.prevs.isEmpty {
+                                nextNode.prevs.append(newNode)
+                            } else {
+                                nextNode.prevs[0] = newNode
                             }
-                        }
-                        let newNode = node.getRegisteredNode(
-                            0,
-                            value: newValue,
-                            constraintState: matchState
-                        )
-                        if nextNode.prevs.isEmpty {
-                            nextNode.prevs.append(newNode)
-                        } else {
-                            nextNode.prevs[0] = newNode
+                            targets.bestValues[k] = newValue
                         }
                     }
                     continue
@@ -841,7 +888,8 @@ extension Kana2Kanji {
                                     continue
                                 }
                                 let newTotal = totalPrev + nextLen
-                                // [Hazkey Community Patch] 末尾ノードでは制約との完全一致を許す。末尾でない経路は厳密なprefixのままにする。
+                                // [Hazkey Community Patch]
+                                // 末尾ノードでは制約との完全一致を許す。末尾でない経路は厳密なprefixのままにする。
                                 let isFinalNextNode = indexMap.dualIndex(for: nextnode.range.endIndex).surfaceIndex == surfaceCount
                                 let ok: Bool = if constraint.hasEOS {
                                     // require strict prefix of constraint, except for the final node reaching EOS

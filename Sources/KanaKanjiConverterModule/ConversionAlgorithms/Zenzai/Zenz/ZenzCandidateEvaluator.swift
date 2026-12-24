@@ -318,7 +318,8 @@ struct ZenzCandidateEvaluator {
         // プロンプトを含めて復号しdropFirst(normalizedPrompt)で落とす旧方式は生成の先頭を欠落させた
         // zenzでは復号結果がnormalizedPromptとバイト同一なので結果は変わらない
         // 同じトークンスライスの先例はpersonalization分岐 (tokens[..<i].dropFirst(promptTokens.count)) にある
-        // [Hazkey Community Patch] 候補の先頭部分の復号を積み上げ式にする。
+        // [Hazkey Community Patch]
+        // 候補の先頭部分の復号を積み上げ式にする。
         // i は評価ループで単調増加するため、前回までの復号結果に tokens[decodedCandidateEnd ..< i] だけを足す。
         // 呼ばれた時にだけ伸ばすので、非 rich 経路の復号量は従来と変わらず、学習優先で次へ進む経路も自然に含まれる。
         var decodedCandidateBytes: [UInt8] = []
@@ -574,16 +575,27 @@ struct ZenzCandidateEvaluator {
         // 前回のlogitsは次の呼び出しで無効になるため使わない
         var logitsStartIndex = startOffset
         var firstTokenIndex = startOffset + 1
-        // [Hazkey Community Patch] 再帰型モデルは打鍵の間で変わらない接頭辞の状態を使い回す
+        // [Hazkey Community Patch]
+        // 再帰型モデルは打鍵の間で変わらない接頭辞の状態を使い回す
         let stablePrefixCount = context.stablePrefixTokenCount(
             prompt: prompt,
             promptTokens: promptTokens,
             memoizationCache: memoizationCache
         )
+        // [Hazkey Community Patch]
+        // Jinenは長文で候補の先頭から食い違うことが多いため、先頭のトークンのみを先に評価する
+        // 他のモデルは、食い違いの位置と計算の丸めの傾向が異なるため対象にしない
+        let evaluatesHeadFirst = context.isJinenModel && !requestRichCandidates
+        var isHeadEvaluation = evaluatesHeadFirst
         while firstTokenIndex < tokens.endIndex {
             // token iの判定に必要なのはtoken i - 1のlogitsまでなので、
             // 最終候補token自体はdecodeしない
-            let evaluationTokens = Array(tokens.dropLast())
+            let lastTokenIndex = tokens.endIndex - 1
+            // 上限を超える候補は分けず、従来どおり評価の失敗とする
+            let evaluationEnd = isHeadEvaluation && lastTokenIndex <= context.maxEvaluationTokenCount
+                ? Self.headEvaluationEnd(logitsStartIndex: logitsStartIndex, lastTokenIndex: lastTokenIndex)
+                : lastTokenIndex
+            let evaluationTokens = Array(tokens[..<evaluationEnd])
             guard let logits = context.evaluationLogits(
                 tokens: evaluationTokens,
                 startOffset: logitsStartIndex,
@@ -595,17 +607,22 @@ struct ZenzCandidateEvaluator {
             }
             retokenizedIndex = nil
             if let result = evaluateTokenRange(
-                firstTokenIndex ..< tokens.endIndex,
+                firstTokenIndex ..< evaluationEnd + 1,
                 logits: logits,
                 logitsStartIndex: logitsStartIndex
             ) {
                 return result
             }
-            guard let index = retokenizedIndex else {
+            if let index = retokenizedIndex {
+                logitsStartIndex = index
+                isHeadEvaluation = evaluatesHeadFirst
+            } else if evaluationEnd < lastTokenIndex {
+                logitsStartIndex = evaluationEnd
+                isHeadEvaluation = false
+            } else {
                 break
             }
-            logitsStartIndex = index
-            firstTokenIndex = index + 1
+            firstTokenIndex = logitsStartIndex + 1
         }
         return finish(
             .pass(
@@ -615,6 +632,19 @@ struct ZenzCandidateEvaluator {
                 }
             )
         )
+    }
+
+    /// 先頭のみを先に評価する時の、評価に渡すトークン列の終端を返す
+    ///
+    /// 残りが短い場合は、分けると評価の回数が増えて遅くなるため、全体を1回で評価する
+    ///
+    /// - Parameters:
+    ///   - logitsStartIndex: ロジットを計算する開始位置
+    ///   - lastTokenIndex: 最後の候補トークンの位置
+    /// - Returns: 評価に渡すトークン列の終端 (この位置のトークンまで判定できる)
+    /// - Note: [Hazkey Community Patch]
+    static func headEvaluationEnd(logitsStartIndex: Int, lastTokenIndex: Int) -> Int {
+        lastTokenIndex - logitsStartIndex > 32 ? logitsStartIndex + 4 : lastTokenIndex
     }
 
     /// jinen (Qwen3) 用にv3条件 (profile/topic/style/preference) と右文脈とalignment separatorを除いたモードを返す
