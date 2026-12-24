@@ -23,8 +23,9 @@ final class HazkeyForwardStateReuseTests: XCTestCase {
         }
     }
 
-    /// 操作ごとにラティスを差分更新し、同じラティスを再利用あり / なしで探索して比べる
+    /// 操作ごとにラティスを差分更新し、同じラティスを再利用ありとなしで探索して比べる
     private func assertSameResult(
+        _ label: String,
         _ edits: [(inout ComposingText) -> Void],
         file: StaticString = #filePath,
         line: UInt = #line
@@ -65,12 +66,12 @@ final class HazkeyForwardStateReuseTests: XCTestCase {
             }
             let reused = search(reusesForwardStates: true)
             let expected = search(reusesForwardStates: false)
-            XCTAssertFalse(expected.isEmpty, "\(step): \(composingText.convertTarget)", file: file, line: line)
-            XCTAssertEqual(reused, expected, "\(step): \(composingText.convertTarget)", file: file, line: line)
+            XCTAssertFalse(expected.isEmpty, "\(label) step \(step): \(composingText.convertTarget)", file: file, line: line)
+            XCTAssertEqual(reused, expected, "\(label) step \(step): \(composingText.convertTarget)", file: file, line: line)
             cache = (composingText, lattice)
         }
         // 再利用の経路を通らずに一致した場合を除く
-        XCTAssertGreaterThan(reusedNodeCount, 0, file: file, line: line)
+        XCTAssertGreaterThan(reusedNodeCount, 0, "\(label): 再利用の経路を通った", file: file, line: line)
     }
 
     private func typing(_ text: String, _ style: InputStyle) -> [(inout ComposingText) -> Void] {
@@ -79,27 +80,29 @@ final class HazkeyForwardStateReuseTests: XCTestCase {
         }
     }
 
-    func testAppendingKana() {
-        self.assertSameResult(self.typing("きょうはこうえんでともだちとあそんだ", .direct))
-    }
-
-    /// 末尾の未確定のローマ字がかなへ置き換わる場合 (拗音・撥音・促音)
-    func testAppendingRoman() {
-        self.assertSameResult(self.typing("kyouhakonnnatokorodegakkounisyuppatusita", .roman2kana))
-    }
-
-    func testEditingMiddleOfInput() {
-        self.assertSameResult(
-            self.typing("kyouhaamegafuru", .roman2kana)
-                + [{ $0.deleteBackwardFromCursorPosition(count: 2) }]
-                + self.typing("tta", .roman2kana)
-                + [
-                    { _ = $0.moveCursorFromCursorPosition(count: -4) },
-                    { $0.deleteBackwardFromCursorPosition(count: 1) },
-                ]
-                + self.typing("mo", .roman2kana)
-                + [{ _ = $0.moveCursorFromCursorPosition(count: 4) }]
-                + self.typing("node", .roman2kana)
-        )
+    func testForwardStateReuseMatchesFullSearch() {
+        let cases: [(label: String, edits: [(inout ComposingText) -> Void])] = [
+            ("かなが追加される場合", self.typing("きょうはこうえんでともだちとあそんだ", .direct)),
+            (
+                "末尾の未確定のローマ字がかなへ置き換わる場合 (拗音・撥音・促音)",
+                self.typing("kyouhakonnnatokorodegakkounisyuppatusita", .roman2kana)
+            ),
+            (
+                "入力の途中を編集する場合",
+                self.typing("kyouhaamegafuru", .roman2kana)
+                    + [{ $0.deleteBackwardFromCursorPosition(count: 2) }]
+                    + self.typing("tta", .roman2kana)
+                    + [
+                        { _ = $0.moveCursorFromCursorPosition(count: -4) },
+                        { $0.deleteBackwardFromCursorPosition(count: 1) },
+                    ]
+                    + self.typing("mo", .roman2kana)
+                    + [{ _ = $0.moveCursorFromCursorPosition(count: 4) }]
+                    + self.typing("node", .roman2kana)
+            ),
+        ]
+        for (label, edits) in cases {
+            self.assertSameResult(label, edits)
+        }
     }
 }

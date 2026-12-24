@@ -8,13 +8,15 @@ import SwiftUtils
 /// ことを避ける。context内のKV再利用は毎回完全なtoken prefixを照合するため、
 /// セッションを跨いでも推論結果には影響しない。
 ///
-/// キャッシュキーはresourceURLとdeviceConfigの両方から構成する
+/// キャッシュキーはモデルのURLとデバイス構成の両方から構成する
 ///
-/// URLだけをキーにすると同じモデルを異なるデバイス構成で要求した際に先に読み込まれた構成のZenzが誤って再利用されてしまう
+/// URLのみをキーにすると同じモデルを異なるデバイス構成で要求した際に先に読み込まれた構成のZenzが誤って再利用されてしまう
 ///
 /// アクセスレベルはテスト容易性のためfileprivateからinternalへ緩和している
 ///
 /// (publicではないためモジュール外からは引き続き不可視)
+///
+/// - Note: [Hazkey Community Patch]
 final class SharedZenzCache: @unchecked Sendable {
     static let shared = SharedZenzCache()
 
@@ -26,7 +28,7 @@ final class SharedZenzCache: @unchecked Sendable {
     ///
     /// 再帰型モデル (Nagamochi) は会話ごとの状態を持つため共有しない
     ///
-    /// 再帰型と分かった時点で既存のエントリを捨ててから返し、zenzのモデルとコンテキストを同時に保持しないようにする
+    /// 再帰型と分かった時点で既存のエントリを捨ててから返し、zenzのモデルとコンテキストを同時に保持しない
     ///
     /// - Parameters:
     ///   - resourceURL: モデルファイルの位置
@@ -40,7 +42,8 @@ final class SharedZenzCache: @unchecked Sendable {
             if !backend.isRecurrent, let cached = self.cache.value(forKey: key) {
                 return cached
             }
-            // [Hazkey Community Patch] 再帰型モデルを共有キャッシュから外す (上流はbackendの指定だけで判定する)
+            // [Hazkey Community Patch]
+            // 再帰型モデルを共有キャッシュから外す (上流はバックエンドの指定のみで判定する)
             if backend.isRecurrent {
                 self.cache.removeAll()
             }
@@ -54,7 +57,7 @@ final class SharedZenzCache: @unchecked Sendable {
         }
     }
 
-    /// モデルURLとデバイス構成からキャッシュキーを作る
+    /// モデルURLとデバイス構成からキャッシュキーを作成する
     ///
     /// 同じモデルでもデバイス構成が違えば別のZenzを保持するために両方をキーに含める
     ///
@@ -66,18 +69,21 @@ final class SharedZenzCache: @unchecked Sendable {
         "\(resourceURL.absoluteString)#\(deviceConfig.deviceName ?? "")#\(deviceConfig.gpuLayers)"
     }
 
-    // [Hazkey Community Patch] 最後に成功したZenzだけを1件保持する
+    // [Hazkey Community Patch]
+    // 最後に成功したZenzのみを1件保持する
     private var cache = ZenzSingleEntryCache<Zenz>()
     private let lock = NSLock()
 }
 
 package final class Zenz {
     package var resourceURL: URL
-    /// このZenzを構築したときのGGMLバックエンドデバイス構成
+    /// このZenzを構築した時のGGMLバックエンドデバイス構成
     ///
     /// 同一URLでも異なる構成の要求には再利用してはならない
     ///
     /// - Note: 再利用可否の判定はZenz.canReuseが行う
+    ///
+    /// - Note: [Hazkey Community Patch]
     package let deviceConfig: ZenzaiDeviceConfig
     /// 要求されたバックエンドの種別
     ///
@@ -98,6 +104,8 @@ package final class Zenz {
     ///   - backend: 要求されたバックエンドの種別 (省略時はzenz)
     /// - Returns: 要求に対応する共有Zenz
     /// - Throws: モデルやコンテキストの読み込みに失敗した場合
+    ///
+    /// - Note: [Hazkey Community Patch]
     package static func shared(
         resourceURL: URL,
         deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig(),
@@ -118,6 +126,8 @@ package final class Zenz {
     ///   - cachedBackend: キャッシュ済みモデルのバックエンド種別 (省略時はzenz)
     ///   - requestedBackend: 要求されたバックエンド種別 (省略時はzenz)
     /// - Returns: URLとデバイス構成とバックエンド種別が全て一致すればtrue
+    ///
+    /// - Note: [Hazkey Community Patch]
     package static func canReuse(
         cachedURL: URL,
         cachedDeviceConfig: ZenzaiDeviceConfig,
@@ -136,6 +146,8 @@ package final class Zenz {
     ///   - deviceConfig: GGMLバックエンドデバイスの構成 (省略時はCPU構成)
     ///   - backend: 要求されたバックエンドの種別 (省略時はzenz)
     /// - Throws: モデルやコンテキストの読み込みに失敗した場合
+    ///
+    /// - Note: [Hazkey Community Patch]
     init(resourceURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig(), backend: ZenzaiBackend = .zenz) throws {
         self.resourceURL = resourceURL
         self.deviceConfig = deviceConfig
@@ -169,7 +181,7 @@ package final class Zenz {
         self.zenzContext?.isJinenModel ?? false
     }
 
-    /// 読み込み中のモデルが再帰型 (RWKV-7などのNagamochi) かどうか
+    /// 読み込み中のモデルが再帰型 (RWKV-7等のNagamochi) かどうか
     ///
     /// 再帰型モデルは共有キャッシュへ登録しない (SharedZenzCache.zenz参照)
     ///

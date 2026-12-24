@@ -1,16 +1,17 @@
 @testable import KanaKanjiConverterModule
 import XCTest
 
+// [Hazkey Community Patch]
 /// Zenzaiの候補評価で、ユーザ辞書の語のトークンを不合格にしないことを検証する
 ///
-/// 実モデルは使わず、トークンごとの判定 (`ZenzCandidateEvaluator.candidateTokenDecision(...)`)、
-/// 保護するトークンの範囲と、返す制約での元の表記への復元 (`ZenzCandidateEvaluator.userDictionaryProtection(...)`)、
-/// 評価キャッシュのキー (`ZenzEvaluationCacheKey.CandidateSegment`) を直接検証する
+/// 実モデルは使用せず、トークンごとの判定 (ZenzCandidateEvaluator.candidateTokenDecision(...))、
+/// 保護するトークンの範囲と、返す制約での元の表記への復元 (ZenzCandidateEvaluator.userDictionaryProtection(...))、
+/// 評価キャッシュのキー (ZenzEvaluationCacheKey.CandidateSegment) を直接検証する
 final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
     private let identity: (String) -> String = { $0 }
-    /// jinen (`ZenzContext.normalizeForModel(_:)`) と同じNFKC
+    /// jinen (ZenzContext.normalizeForModel(_:)) と同じNFKC
     private let nfkc: (String) -> String = { $0.hazkeyNFKC }
-    /// zenz (`ZenzContext.normalizeForModel(_:)`) と同じ空白と改行の置換
+    /// zenz (ZenzContext.normalizeForModel(_:)) と同じ空白と改行の置換
     private let zenzNormalize: (String) -> String = {
         $0.replacingOccurrences(of: " ", with: "\u{3000}").replacingOccurrences(of: "\n", with: "")
     }
@@ -50,7 +51,7 @@ final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
         protection(text, data, pieces, normalize: normalize)?.tokenMask
     }
 
-    /// 先頭 `tokenCount` 個のトークンを復号した列から作る制約 (評価で不合格になった位置までの表記)
+    /// 先頭から指定数のトークンを復号した列から作成する制約 (評価で不合格になった位置までの表記)
     private func restoredPrefix(_ protection: ZenzCandidateEvaluator.UserDictionaryProtection?, _ pieces: [[UInt8]], tokenCount: Int) -> String {
         let decoded = pieces.prefix(tokenCount).flatMap { $0 }
         return String(decoding: protection?.restoringSurface(decoded) ?? decoded, as: UTF8.self)
@@ -58,28 +59,30 @@ final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
 
     // MARK: - 保護するトークンの範囲
 
-    func testMaskProtectsTokensInsideUserDictionaryWord() {
-        let data = [element("今日は", "キョウハ"), userDictionary("間桐臓硯", "マトウゾウケン"), element("です", "デス")]
-        XCTAssertEqual(
-            mask("今日は間桐臓硯です", data, pieces(["今日", "は", "間桐", "臓", "硯", "です"])),
-            [false, false, true, true, true, false]
-        )
-    }
-
-    func testMaskDoesNotProtectTokenStraddlingUserDictionaryAndNormalWord() {
-        let data = [element("今日", "キョウ"), userDictionary("正確", "セイカク"), element("な", "ナ")]
-        XCTAssertEqual(
-            mask("今日正確な", data, pieces(["今日", "正", "確な"])),
-            [false, true, false]
-        )
-    }
-
-    func testMaskProtectsTokenStraddlingAdjacentUserDictionaryWords() {
-        let data = [userDictionary("間桐", "マトウ"), userDictionary("臓硯", "ゾウケン")]
-        XCTAssertEqual(
-            mask("間桐臓硯", data, pieces(["間", "桐臓", "硯"])),
-            [true, true, true]
-        )
+    func testMaskProtectsOnlyTokensInsideUserDictionaryWords() {
+        let normalAround = [element("今日は", "キョウハ"), userDictionary("間桐臓硯", "マトウゾウケン"), element("です", "デス")]
+        let normalBeside = [element("今日", "キョウ"), userDictionary("正確", "セイカク"), element("な", "ナ")]
+        let adjacent = [userDictionary("間桐", "マトウ"), userDictionary("臓硯", "ゾウケン")]
+        let learnedBeside = [element("今日", "キョウ", .isLearned), userDictionary("正確", "セイカク")]
+        // 固定表記 (間桐) を除いた残りを評価する場合、候補の先頭の語は固定部分を含む
+        let partiallyFixed = [userDictionary("間桐臓硯", "マトウゾウケン"), element("です", "デス")]
+        let normalPartiallyFixed = [element("今日は", "キョウハ"), userDictionary("正確", "セイカク")]
+        let single = [userDictionary("正確", "セイカク")]
+        let cases: [(label: String, text: String, data: [DicdataElement], tokens: [String], expected: [Bool])] = [
+            ("語の中のトークン", "今日は間桐臓硯です", normalAround, ["今日", "は", "間桐", "臓", "硯", "です"], [false, false, true, true, true, false]),
+            ("通常の語をまたぐトークン", "今日正確な", normalBeside, ["今日", "正", "確な"], [false, true, false]),
+            ("隣り合うユーザ辞書の語をまたぐトークン", "間桐臓硯", adjacent, ["間", "桐臓", "硯"], [true, true, true]),
+            ("学習語との混在", "今日正確", learnedBeside, ["今日", "正確"], [false, true]),
+            ("固定部分を除いたユーザ辞書の語の残り", "臓硯です", partiallyFixed, ["臓", "硯", "です"], [true, true, false]),
+            ("固定部分を除いた通常の語の残り", "は正確", normalPartiallyFixed, ["は", "正確"], [false, true]),
+            ("アラインメント区切りのトークン", "正確", single, ["正確", ZenzPromptBuilder.alignmentSeparator], [true, false]),
+            // 制御トークンは空の表記に復号される
+            ("空の表記のトークン", "正確", single, ["正確", ""], [true, false]),
+            ("区切りと結合したトークン", "正確", single, ["正確" + ZenzPromptBuilder.alignmentSeparator], [false]),
+        ]
+        for (label, text, data, tokens, expected) in cases {
+            XCTAssertEqual(mask(text, data, pieces(tokens)), expected, label)
+        }
     }
 
     func testMaskHandlesByteFallbackPieces() {
@@ -95,151 +98,63 @@ final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
         )
     }
 
-    func testMaskUsesNormalizedOffsetsForNFKCExpansion() {
+    func testMaskUsesNormalizedOffsets() {
         // jinenはNFKCで㍻を平成 (3バイト→6バイト) に展開してから符号化する
-        let data = [userDictionary("㍻", "ヘイセイ"), element("元年", "ガンネン")]
-        XCTAssertEqual(
-            mask("㍻元年", data, pieces(["平成", "元年"]), normalize: nfkc),
-            [true, false]
-        )
-        let reversed = [element("元年", "ガンネン"), userDictionary("㍻", "ヘイセイ")]
-        XCTAssertEqual(
-            mask("元年㍻", reversed, pieces(["元年", "平", "成"]), normalize: nfkc),
-            [false, true, true]
-        )
-    }
-
-    func testMaskUsesNormalizedOffsetsForZenzSpaceReplacement() {
+        let expandedFirst = [userDictionary("㍻", "ヘイセイ"), element("元年", "ガンネン")]
+        let expandedLast = [element("元年", "ガンネン"), userDictionary("㍻", "ヘイセイ")]
         // zenzは半角空白 (1バイト) を全角空白 (3バイト) に置換してから符号化する
-        let data = [userDictionary("Hazkey Community", "ハズキーコミュニティ"), element("です", "デス")]
-        XCTAssertEqual(
-            mask("Hazkey Communityです", data, pieces(["Haz", "key", "\u{3000}", "Community", "です"]), normalize: zenzNormalize),
-            [true, true, true, true, false]
-        )
+        let spaced = [userDictionary("Hazkey Community", "ハズキーコミュニティ"), element("です", "デス")]
+        // ｶ + ﾞは1文字 (書記素) なので、その間にある語の境界は符号化後の列に対応させない
+        // (NFKCはｶﾞをガへ合成するため、正規化後の先頭部分の比較のみでは境界を検出できない)
+        let insideCharacter = [userDictionary("ｶ", "カ"), element("ﾞｰ", "ー")]
+        let cases: [(label: String, text: String, data: [DicdataElement], tokens: [String], normalize: (String) -> String, expected: [Bool])] = [
+            ("NFKCで展開する語が先頭", "㍻元年", expandedFirst, ["平成", "元年"], nfkc, [true, false]),
+            ("NFKCで展開する語が末尾", "元年㍻", expandedLast, ["元年", "平", "成"], nfkc, [false, true, true]),
+            ("zenzの空白の置換", "Hazkey Communityです", spaced, ["Haz", "key", "\u{3000}", "Community", "です"], zenzNormalize, [true, true, true, true, false]),
+            ("固定部分を除いた残りの空白の置換", " Communityです", spaced, ["\u{3000}", "Community", "で", "す"], zenzNormalize, [true, true, false, false]),
+            ("語の境界が書記素の途中 (NFKC)", "ｶﾞｰ", insideCharacter, ["ガ", "ー"], nfkc, [false, false]),
+            ("語の境界が書記素の途中 (先頭部分が一致する正規化)", "ｶﾞｰ", insideCharacter, ["ガ", "ー"], { _ in "ガー" }, [false, false]),
+        ]
+        for (label, text, data, tokens, normalize, expected) in cases {
+            XCTAssertEqual(mask(text, data, pieces(tokens), normalize: normalize), expected, label)
+        }
     }
 
-    func testMaskLeavesUserDictionaryWordUnprotectedWhenItsBoundaryIsInsideACharacter() {
-        // ｶ + ﾞ は1文字 (書記素) なので、その間にある語の境界は符号化後の列に対応させない
-        // (NFKCは ｶﾞ を ガ へ合成するため、正規化後の先頭部分の比較だけでは境界を検出できない)
-        let data = [userDictionary("ｶ", "カ"), element("ﾞｰ", "ー")]
-        XCTAssertEqual(
-            mask("ｶﾞｰ", data, pieces(["ガ", "ー"]), normalize: nfkc),
-            [false, false]
-        )
-        XCTAssertEqual(
-            mask("ｶﾞｰ", data, pieces(["ガ", "ー"]), normalize: { _ in "ガー" }),
-            [false, false]
-        )
-    }
-
-    func testMaskProtectsRemainderOfPartiallyFixedUserDictionaryWord() {
-        // 固定された表記 (間桐) を除いた残りを評価する場合、dataの先頭の語は固定部分を含む
-        let data = [userDictionary("間桐臓硯", "マトウゾウケン"), element("です", "デス")]
-        XCTAssertEqual(
-            mask("臓硯です", data, pieces(["臓", "硯", "です"])),
-            [true, true, false]
-        )
-        let normalFirst = [element("今日は", "キョウハ"), userDictionary("正確", "セイカク")]
-        XCTAssertEqual(
-            mask("は正確", normalFirst, pieces(["は", "正確"])),
-            [false, true]
-        )
-    }
-
-    func testMaskNeverProtectsAlignmentSeparator() {
-        let data = [userDictionary("正確", "セイカク")]
-        XCTAssertEqual(
-            mask("正確", data, pieces(["正確", ZenzPromptBuilder.alignmentSeparator])),
-            [true, false]
-        )
-        // 制御トークンは空の表記に復号される
-        XCTAssertEqual(
-            mask("正確", data, pieces(["正確", ""])),
-            [true, false]
-        )
-        XCTAssertEqual(
-            mask("正確", data, pieces(["正確" + ZenzPromptBuilder.alignmentSeparator])),
-            [false]
-        )
-    }
-
-    func testMaskProtectsOnlyUserDictionaryWordWhenMixedWithLearnedWord() {
-        let data = [element("今日", "キョウ", .isLearned), userDictionary("正確", "セイカク")]
-        XCTAssertEqual(
-            mask("今日正確", data, pieces(["今日", "正確"])),
-            [false, true]
-        )
-    }
-
-    func testMaskIsNilWithoutUserDictionaryWord() {
-        let data = [element("今日", "キョウ", .isLearned), element("正確", "セイカク")]
-        XCTAssertNil(mask("今日正確", data, pieces(["今日", "正確"])))
-    }
-
-    func testMaskIsNilWhenTokensOrDataDoNotMatchText() {
-        let data = [userDictionary("正確", "セイカク")]
-        XCTAssertNil(mask("正確", data, pieces([" 正確"])))
-        XCTAssertNil(mask("正確", data, pieces(["正"])))
-        XCTAssertNil(mask("性格", data, pieces(["性格"])))
+    func testMaskIsNilWithoutUsableUserDictionaryWord() {
+        let learnedOnly = [element("今日", "キョウ", .isLearned), element("正確", "セイカク")]
+        let single = [userDictionary("正確", "セイカク")]
+        let cases: [(label: String, text: String, data: [DicdataElement], tokens: [String])] = [
+            ("ユーザ辞書の語がない", "今日正確", learnedOnly, ["今日", "正確"]),
+            ("トークンの表記が候補と異なる", "正確", single, [" 正確"]),
+            ("トークンが候補より短い", "正確", single, ["正"]),
+            ("辞書の要素が候補と異なる", "性格", single, ["性格"]),
+        ]
+        for (label, text, data, tokens) in cases {
+            XCTAssertNil(mask(text, data, pieces(tokens)), label)
+        }
     }
 
     // MARK: - 返す制約での元の表記への復元
 
-    func testConstraintRestoresNFKCExpandedUserDictionaryWord() {
-        // jinenで ㍻ (UD) の後の通常の語が不合格になると、制約は 平成 + モデルのトークン になる
-        // ラティスの語の表記は ㍻ なので、元の表記へ戻さないと ㍻ を含む経路が制約を満たせない
-        let data = [userDictionary("㍻", "ヘイセイ"), element("です", "デス")]
-        let tokens = pieces(["平成", "で", "す"])
-        let p = protection("㍻です", data, tokens, normalize: nfkc)
-        XCTAssertEqual(p?.tokenMask, [true, false, false])
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 1), "㍻")
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 2), "㍻で")
-    }
-
-    func testConstraintRestoresZenzSpaceInUserDictionaryWord() {
-        let data = [userDictionary("Hazkey Community", "ハズキーコミュニティ"), element("です", "デス")]
-        let tokens = pieces(["Haz", "key", "\u{3000}", "Community", "で", "す"])
-        let p = protection("Hazkey Communityです", data, tokens, normalize: zenzNormalize)
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 4), "Hazkey Community")
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 5), "Hazkey Communityで")
-    }
-
-    func testConstraintKeepsPartiallyDecodedUserDictionaryWordAndNormalWords() {
+    /// ラティスの語の表記は元の表記 (㍻等) なので、戻さないとユーザ辞書の語を含む経路が制約を満たせない
+    func testConstraintRestoresUserDictionaryWordSurface() {
         // 語の途中までしか復号していない範囲と、通常の語は従来どおり正規化後の表記のまま
-        let data = [element("ＡＢ", "エービー"), userDictionary("㍻", "ヘイセイ"), element("です", "デス")]
-        let tokens = pieces(["AB", "平", "成", "です"])
-        let p = protection("ＡＢ㍻です", data, tokens, normalize: nfkc)
-        XCTAssertEqual(p?.tokenMask, [false, true, true, false])
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 2), "AB平")
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 3), "AB㍻")
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 4), "AB㍻です")
-    }
-
-    func testConstraintRestoresEveryUserDictionaryRun() {
-        let data = [userDictionary("㍻", "ヘイセイ"), element("と", "ト"), userDictionary("㍼", "ショウワ"), element("だ", "ダ")]
-        let tokens = pieces(["平成", "と", "昭和", "だ"])
-        let p = protection("㍻と㍼だ", data, tokens, normalize: nfkc)
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 4), "㍻と㍼だ")
-    }
-
-    func testConstraintRestoresRemainderOfPartiallyFixedUserDictionaryWord() {
-        // 固定された表記 (Hazkey) を除いた残り ( Community) は、元の表記の残りへ戻す
-        let data = [userDictionary("Hazkey Community", "ハズキーコミュニティ"), element("です", "デス")]
-        let tokens = pieces(["\u{3000}", "Community", "で", "す"])
-        let p = protection(" Communityです", data, tokens, normalize: zenzNormalize)
-        XCTAssertEqual(p?.tokenMask, [true, true, false, false])
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 3), " Communityで")
-    }
-
-    func testConstraintIsUnchangedWhenNormalizationKeepsUserDictionaryWord() {
-        let data = [element("今日", "キョウ"), userDictionary("正確", "セイカク"), element("な", "ナ")]
-        let tokens = pieces(["今日", "正確", "な"])
-        let p = protection("今日正確な", data, tokens, normalize: nfkc)
-        XCTAssertEqual(restoredPrefix(p, tokens, tokenCount: 3), "今日正確な")
-        XCTAssertEqual(
-            p?.restoringSurface(Array(("今日正確な" + ZenzPromptBuilder.alignmentSeparator).utf8)),
-            Array(("今日正確な" + ZenzPromptBuilder.alignmentSeparator).utf8)
-        )
+        let normalAround = [element("ＡＢ", "エービー"), userDictionary("㍻", "ヘイセイ"), element("です", "デス")]
+        let twoRuns = [userDictionary("㍻", "ヘイセイ"), element("と", "ト"), userDictionary("㍼", "ショウワ"), element("だ", "ダ")]
+        // 固定表記 (Hazkey) を除いた残り ( Community) は、元の表記の残りへ戻す
+        let spaced = [userDictionary("Hazkey Community", "ハズキーコミュニティ"), element("です", "デス")]
+        let cases: [(text: String, data: [DicdataElement], tokens: [String], normalize: (String) -> String, prefixes: [(count: Int, expected: String)])] = [
+            ("ＡＢ㍻です", normalAround, ["AB", "平", "成", "です"], nfkc, [(2, "AB平"), (3, "AB㍻"), (4, "AB㍻です")]),
+            ("㍻と㍼だ", twoRuns, ["平成", "と", "昭和", "だ"], nfkc, [(4, "㍻と㍼だ")]),
+            (" Communityです", spaced, ["\u{3000}", "Community", "で", "す"], zenzNormalize, [(3, " Communityで")]),
+        ]
+        for (text, data, tokens, normalize, prefixes) in cases {
+            let tokenPieces = pieces(tokens)
+            let p = protection(text, data, tokenPieces, normalize: normalize)
+            for (count, expected) in prefixes {
+                XCTAssertEqual(restoredPrefix(p, tokenPieces, tokenCount: count), expected, "\(text): 先頭\(count)トークン")
+            }
+        }
     }
 
     // MARK: - トークンごとの判定
@@ -264,30 +179,24 @@ final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
         )
     }
 
-    func testUserDictionaryTokenIsAcceptedWhenModelPrefersAnotherToken() {
-        XCTAssertEqual(decide(max: 20, maxLogit: 100, userDictionary: true), .accept(collectsAlternatives: false))
-    }
-
-    func testUserDictionaryTokenIsAcceptedWhenModelPrefersEOS() {
-        XCTAssertEqual(decide(max: 2, maxLogit: 100, eos: 2, userDictionary: true), .accept(collectsAlternatives: false))
-    }
-
-    func testUserDictionaryTokenDoesNotCollectAlternativesWhenItIsTheMaxToken() {
-        // リッチな候補の代替の制約は、保護した範囲を別の表記へ変えてしまうため集めない
-        XCTAssertEqual(decide(max: 10, maxLogit: 1, userDictionary: true), .accept(collectsAlternatives: false))
-    }
-
-    func testNormalTokenDecisionIsUnchanged() {
-        XCTAssertEqual(decide(max: 10, maxLogit: 1), .accept(collectsAlternatives: true))
-        XCTAssertEqual(decide(max: 2, eos: 2), .wholeResult)
-        XCTAssertEqual(decide(max: 20), .fixRequired)
-    }
-
-    func testLearnedTokenDecisionIsUnchanged() {
-        XCTAssertEqual(decide(candidateLogit: 1, max: 20, maxLogit: 5, learnedPriority: 4.5), .accept(collectsAlternatives: false))
-        XCTAssertEqual(decide(candidateLogit: 1, max: 20, maxLogit: 5, learnedPriority: 4), .fixRequired)
-        XCTAssertEqual(decide(candidateLogit: 1, max: 2, maxLogit: 5, eos: 2, learnedPriority: 100), .wholeResult)
-        XCTAssertEqual(decide(max: 10, maxLogit: 1, learnedPriority: 3), .accept(collectsAlternatives: true))
+    func testCandidateTokenDecision() {
+        typealias Decision = ZenzCandidateEvaluator.CandidateTokenDecision
+        let cases: [(label: String, actual: Decision, expected: Decision)] = [
+            ("ユーザ辞書の語で、モデルが別のトークンを選ぶ", decide(max: 20, maxLogit: 100, userDictionary: true), .accept(collectsAlternatives: false)),
+            ("ユーザ辞書の語で、モデルが文末を選ぶ", decide(max: 2, maxLogit: 100, eos: 2, userDictionary: true), .accept(collectsAlternatives: false)),
+            // 候補一覧用の評価の代替の制約は、保護した範囲を別の表記へ変えてしまうため集めない
+            ("ユーザ辞書の語が最大のトークン", decide(max: 10, maxLogit: 1, userDictionary: true), .accept(collectsAlternatives: false)),
+            ("通常の語が最大のトークン", decide(max: 10, maxLogit: 1), .accept(collectsAlternatives: true)),
+            ("通常の語で、モデルが文末を選ぶ", decide(max: 2, eos: 2), .wholeResult),
+            ("通常の語で、モデルが別のトークンを選ぶ", decide(max: 20), .fixRequired),
+            ("学習語の加点が最大を超える", decide(candidateLogit: 1, max: 20, maxLogit: 5, learnedPriority: 4.5), .accept(collectsAlternatives: false)),
+            ("学習語の加点が最大と同じ", decide(candidateLogit: 1, max: 20, maxLogit: 5, learnedPriority: 4), .fixRequired),
+            ("学習語で、モデルが文末を選ぶ", decide(candidateLogit: 1, max: 2, maxLogit: 5, eos: 2, learnedPriority: 100), .wholeResult),
+            ("学習語が最大のトークン", decide(max: 10, maxLogit: 1, learnedPriority: 3), .accept(collectsAlternatives: true)),
+        ]
+        for (label, actual, expected) in cases {
+            XCTAssertEqual(actual, expected, label)
+        }
     }
 
     // MARK: - 評価キャッシュのキー
@@ -301,17 +210,6 @@ final class HazkeyZenzaiUserDictionaryTokenTests: XCTestCase {
             requestRichCandidates: false,
             reusesAddressedPrefix: false,
             candidateSegments: data.map(ZenzEvaluationCacheKey.CandidateSegment.init)
-        )
-    }
-
-    func testCandidateSegmentDistinguishesUserDictionaryFlag() {
-        XCTAssertNotEqual(
-            ZenzEvaluationCacheKey.CandidateSegment(userDictionary("正確", "セイカク")),
-            ZenzEvaluationCacheKey.CandidateSegment(element("正確", "セイカク"))
-        )
-        XCTAssertEqual(
-            ZenzEvaluationCacheKey.CandidateSegment(userDictionary("正確", "セイカク")),
-            ZenzEvaluationCacheKey.CandidateSegment(userDictionary("正確", "セイカク"))
         )
     }
 

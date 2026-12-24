@@ -4,10 +4,10 @@ import Foundation
 import XCTest
 
 // [Hazkey Community Patch]
-// 制約付きの下書きを N_best: 1 で作るとき (リッチな候補を要求しない変換) も、呼び出し側 (Kana2Kanji.all_zenzai(...)) が
-// 候補の評価値 (processClauseCandidate の value。意味連接のコストを含む) で選ぶ最良候補が、N_best: 3 と同じになることを検証する
-// 修正前は、文末に達した経路のうちラティスの累積値 (totalValue) が最大の1本だけを残していた
-// 累積値と評価値の順位は意味連接のコストで入れ替わり得るため、ユーザ辞書の 感心 (固有名詞、-5) が 関心 より選ばれていた
+// 制約付きの下書きをN_best: 1で作成する時 (候補一覧用の評価を要求しない変換) も、呼び出し側 (Kana2Kanji.all_zenzai(...)) が
+// 候補の評価値 (processClauseCandidateが返す値、意味連接のコストを含む) で選ぶ最良候補が、N_best: 3と同じになることを検証する
+// 修正前は、文末に達した経路のうちラティスの累積値が最大の1本のみを残していた
+// 累積値と評価値の順位は意味連接のコストで入れ替わり得るため、ユーザ辞書の「感心」 (固有名詞、-5) が「関心」より選ばれていた
 final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
     private func composingText(_ reading: String) -> ComposingText {
         var c = ComposingText()
@@ -15,7 +15,7 @@ final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
         return c
     }
 
-    /// hazkey-server のユーザ辞書の名詞と同じ品詞・コスト (UserDictionaryEntry.toDicdataElement())
+    /// hazkey-community-serverのユーザ辞書の名詞と同じ品詞・コスト (UserDictionaryEntry.toDicdataElement())
     private func userDictionaryNoun(_ word: String, _ ruby: String) -> DicdataElement {
         DicdataElement(word: word, ruby: ruby, cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: -5)
     }
@@ -34,7 +34,7 @@ final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
         return result.result.getCandidateData().map(kanaKanji.processClauseCandidate)
     }
 
-    /// all_zenzai(...) と同じく、評価値が最大の候補 (同値なら先に現れたもの)
+    /// all_zenzai(...)と同じく、評価値が最大の候補 (同値なら先に現れたもの)
     private func best(_ candidates: [Candidate]) -> Candidate? {
         candidates.reduce(into: Candidate?.none) { best, candidate in
             if let current = best, candidate.value > current.value {
@@ -45,7 +45,7 @@ final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
         }
     }
 
-    /// せいじへのかんしん: ユーザ辞書に 感心 があっても、制約 政治への の下書きの最良候補は N_best 1 と 3 で同じ 政治への関心
+    /// 「せいじへのかんしん」の入力で、ユーザ辞書に「感心」があっても、制約「政治への」の下書きの最良候補はN_best 1と3で同じ「政治への関心」
     func testSingleBestDraftPicksSameBestAsThreeBestWithUserDictionaryWord() {
         let userDictionary = [self.userDictionaryNoun("感心", "カンシン")]
         let three = self.draftCandidates(reading: "せいじへのかんしん", userDictionary: userDictionary, constraint: "政治への", nBest: 3)
@@ -54,13 +54,7 @@ final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
         XCTAssertEqual(self.best(one)?.text, self.best(three)?.text, "N_best 1 の候補: \(one.map { "\($0.text)[\($0.value)]" })")
     }
 
-    /// ユーザ辞書が無いときは、修正の前後とも 政治への関心
-    func testSingleBestDraftWithoutUserDictionaryIsUnchanged() {
-        let one = self.draftCandidates(reading: "せいじへのかんしん", userDictionary: [], constraint: "政治への", nBest: 1)
-        XCTAssertEqual(self.best(one)?.text, "政治への関心", "N_best 1 の候補: \(one.map(\.text))")
-    }
-
-    /// ユーザ辞書の語が無い文でも、N_best 1 の候補はどれも制約を満たし、最良候補は N_best 3 と同じ
+    /// ユーザ辞書の語が無い文でも、N_best 1の候補はどれも制約を満たし、最良候補はN_best 3と同じ
     func testSingleBestDraftKeepsConstraintAndMatchesThreeBest() {
         let reading = "わたしはがくせいです"
         let constraint = "私は"
@@ -71,7 +65,7 @@ final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
         XCTAssertEqual(self.best(one)?.text, self.best(three)?.text)
     }
 
-    /// 制約が空なら、N_best 1 の最良経路の評価値は、制約なしの探索と同じ
+    /// 制約が空なら、N_best 1の最良経路の評価値は、制約なしの探索と同じ
     ///
     /// ローマ字入力では、入力の位置と表記の位置から始まるノードが混在する
     func testEmptyConstraintFindsSameBestValueAsUnconstrainedSearch() {

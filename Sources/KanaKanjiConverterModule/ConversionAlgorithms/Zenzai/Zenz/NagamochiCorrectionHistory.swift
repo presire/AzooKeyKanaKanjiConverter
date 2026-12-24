@@ -3,7 +3,8 @@ import SwiftUtils
 #if os(macOS)
 import CryptoKit
 import Darwin
-// [Hazkey Community Patch] Linuxでも書き込みロック (flock) を使う
+// [Hazkey Community Patch]
+// Linuxでも書き込みロック (flock) を使用する
 #elseif canImport(Glibc)
 import Glibc
 #endif
@@ -70,9 +71,10 @@ final class NagamochiCorrectionHistory {
     static let maxStateSize = 16 * 1024 * 1024
     /// Linuxのllama.cpp直接経路で保存する状態形式の識別子
     ///
-    /// llama.cppの再帰型の状態形式が互換性を失う変更を受けたときは版を上げる (v2)
+    /// llama.cppの再帰型の状態形式が互換性を失う変更を受けた時はバージョンを上げる (v2)
     ///
-    /// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
     static let llamaStateBackendID = "hazkey-llama-state-v1"
     private static let capacity = 256
     private static let maxIndexSize = 2 * 1024 * 1024
@@ -86,7 +88,8 @@ final class NagamochiCorrectionHistory {
     ///
     /// - Parameter directory: モデルとバックエンドごとの訂正履歴のディレクトリ
     ///
-    /// - Note: [Hazkey Community Patch] 学習データの削除で、全ての保存先を開くために追加
+    /// - Note: [Hazkey Community Patch]
+    ///   学習データの削除で、全ての保存先を開くために追加
     init(directory: URL) {
         self.directory = directory
         self.refresh()
@@ -96,7 +99,8 @@ final class NagamochiCorrectionHistory {
         guard library.isFileURL else {
             throw CocoaError(.fileReadUnsupportedScheme)
         }
-        // [Hazkey Community Patch] バックエンドの識別子を受け取る初期化へ委ねる
+        // [Hazkey Community Patch]
+        // バックエンドの識別子を受け取る初期化へ委ねる
         try self.init(root: root, model: model, backendID: Self.fingerprint(file: library))
     }
 
@@ -105,10 +109,11 @@ final class NagamochiCorrectionHistory {
     /// - Parameters:
     ///   - root: 訂正履歴の保存先の親ディレクトリ
     ///   - model: モデルの重みファイル
-    ///   - backendID: 状態形式を区別するバックエンドの識別子 (パスの1要素として使う)
-    /// - Throws: URLがファイルでないとき、識別子が不正なとき、モデルを読めないとき
+    ///   - backendID: 状態形式を区別するバックエンドの識別子 (パスの1要素として使用する)
+    /// - Throws: URLがファイルでない時、識別子が不正な時、モデルを読めない時
     ///
-    /// - Note: [Hazkey Community Patch] Linuxのllama.cpp直接経路はライブラリの指紋の代わりに固定の識別子を使う
+    /// - Note: [Hazkey Community Patch]
+    ///   Linuxのllama.cpp直接経路はライブラリの指紋の代わりに固定の識別子を使用する
     convenience init(root: URL, model: URL, backendID: String) throws {
         guard root.isFileURL, model.isFileURL else {
             throw CocoaError(.fileReadUnsupportedScheme)
@@ -134,7 +139,8 @@ final class NagamochiCorrectionHistory {
     /// - Parameter root: 訂正履歴の保存先の親ディレクトリ
     /// - Returns: 索引ファイルを持つモデル・バックエンドごとのディレクトリ
     ///
-    /// - Note: [Hazkey Community Patch] 学習データの削除で使う
+    /// - Note: [Hazkey Community Patch]
+    ///   学習データの削除で使用する
     static func storedDirectories(root: URL) -> [URL] {
         let manager = FileManager.default
         let top = root.appendingPathComponent(Self.rootDirectoryName, isDirectory: true)
@@ -207,10 +213,11 @@ final class NagamochiCorrectionHistory {
     /// 記録した訂正と別名のどれかが条件に合えば、その記録を消す
     ///
     /// - Parameter shouldForget: 消す語の条件
-    /// - Returns: 消した記録の件数 (0件のときは索引を書き換えない)
-    /// - Throws: 書き込みロックや索引の書き込みに失敗したとき
+    /// - Returns: 消した記録の件数 (0件の時は索引を書き換えない)
+    /// - Throws: 書き込みロックや索引の書き込みに失敗した時
     ///
-    /// - Note: [Hazkey Community Patch] 学習データの削除と連動させるために追加
+    /// - Note: [Hazkey Community Patch]
+    ///   学習データの削除と連動させるために追加
     func forget(where shouldForget: (NagamochiCorrectionTerm) -> Bool) throws -> Int {
         try self.withWriteLock {
             self.loadIndex()
@@ -279,7 +286,8 @@ final class NagamochiCorrectionHistory {
         guard flock(descriptor, LOCK_EX) == 0 else { throw CocoaError(.fileWriteUnknown) }
         return try body()
         #elseif canImport(Glibc)
-        // [Hazkey Community Patch] LinuxでもmacOSと同じ排他ロックで書き込む
+        // [Hazkey Community Patch]
+        // LinuxでもmacOSと同じ排他ロックで書き込む
         try FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let url = self.directory.appendingPathComponent("write.lock")
@@ -294,7 +302,8 @@ final class NagamochiCorrectionHistory {
     }
 
     private static func fingerprint(file: URL) throws -> String {
-        // [Hazkey Community Patch] 同じファイルの指紋はプロセスの中で使い回す (79MBのモデルで約200msかかるため)
+        // [Hazkey Community Patch]
+        // 同じファイルの指紋はプロセスの中で再利用する (79MBのモデルで約200msかかるため)
         let before = FileIdentity(file)
         if let before, let cached = FingerprintCache.shared.value(for: before) {
             return cached
@@ -307,7 +316,7 @@ final class NagamochiCorrectionHistory {
         return value
     }
 
-    /// 指紋を使い回してよいかを判定するためのファイルの同一性
+    /// 指紋を再利用してよいかを判定するためのファイルの同一性
     ///
     /// 内容を書き換えると更新時刻か状態変更時刻が変わるため、両方が同じなら同じ内容とみなす
     ///
@@ -321,13 +330,13 @@ final class NagamochiCorrectionHistory {
         let size: Int64
         /// 更新時刻 (秒とナノ秒)
         let modified: [Int]
-        /// 状態変更時刻 (秒とナノ秒。利用者が任意の値へ戻せない)
+        /// 状態変更時刻 (秒とナノ秒、利用者が任意の値へ戻せない)
         let changed: [Int]
 
         /// ファイルの同一性を読み取る (シンボリックリンクは辿る)
         ///
         /// - Parameter url: 対象のファイル
-        /// - Returns: ファイルの同一性 (読み取れないとき、対応しない環境ではnil)
+        /// - Returns: ファイルの同一性 (読み取れない時、対応しない環境ではnil)
         init?(_ url: URL) {
             #if os(macOS) || canImport(Glibc)
             var info = stat()
@@ -348,7 +357,7 @@ final class NagamochiCorrectionHistory {
         }
     }
 
-    /// プロセスの中だけで指紋を覚えておく表 (ファイルには保存しない)
+    /// プロセスの中でのみ指紋を覚えておく表 (ファイルには保存しない)
     ///
     /// - Note: [Hazkey Community Patch]
     final class FingerprintCache: @unchecked Sendable {
@@ -357,7 +366,7 @@ final class NagamochiCorrectionHistory {
         /// 覚えておく指紋の上限
         static let capacity = 8
 
-        /// 表の読み書きを直列化する錠
+        /// 表の読み書きを直列化するロック
         private let lock = NSLock()
         /// ファイルの同一性ごとの指紋
         private var values: [FileIdentity: String] = [:]
@@ -365,14 +374,14 @@ final class NagamochiCorrectionHistory {
         /// 覚えている指紋を返す
         ///
         /// - Parameter identity: ファイルの同一性
-        /// - Returns: 指紋 (覚えていないときはnil)
+        /// - Returns: 指紋 (覚えていない時はnil)
         func value(for identity: FileIdentity) -> String? {
             self.lock.withLock { self.values[identity] }
         }
 
         /// 指紋を覚える
         ///
-        /// 上限を超えるときは全て忘れてから覚える
+        /// 上限を超える時は全て忘れてから覚える
         ///
         /// - Parameters:
         ///   - value: 指紋
@@ -401,7 +410,8 @@ final class NagamochiCorrectionHistory {
         #if os(macOS)
         return Data(SHA256.hash(data: data))
         #else
-        // [Hazkey Community Patch] CryptoKitが無い環境は純SwiftのSHA-256を使う
+        // [Hazkey Community Patch]
+        // CryptoKitが無い環境は純SwiftのSHA-256を使用する
         return HazkeySHA256.hash(data)
         #endif
     }

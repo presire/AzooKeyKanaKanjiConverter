@@ -1,7 +1,7 @@
 // [Hazkey Community Patch]
-// 要求で保護を指定された学習語 (`ConvertRequestOptions.ZenzaiMode.protectedLearnedWords`) を、
+// 要求で保護を指定された学習語 (ConvertRequestOptions.ZenzaiMode.protectedLearnedWords) を、
 // Zenzaiの評価・再試行・制約の引き継ぎでユーザ辞書の語と同じく扱うことを、モデルなしで検証する
-// 指定のない学習語は従来どおり扱う (別の文脈では Zenzai が選び直せる)
+// 指定のない学習語は従来どおり扱う (別の文脈ではZenzaiが選び直せる)
 @testable import KanaKanjiConverterModule
 import XCTest
 
@@ -12,31 +12,33 @@ final class HazkeyZenzaiProtectedLearnedWordTests: XCTestCase {
     // MARK: - 保護の判定
 
     func testProtectsOnlySpecifiedLearnedWord() {
-        XCTAssertTrue(Self.protection.protects(Self.element("機械", "キカイ", metadata: .isLearned)))
-        XCTAssertFalse(Self.protection.protects(Self.element("機会", "キカイ", metadata: .isLearned)))
-        XCTAssertFalse(Self.protection.protects(Self.element("機械", "キカイ")))
-        XCTAssertTrue(Self.protection.protects(Self.element("機会", "キカイ", metadata: .isFromUserDictionary)))
-    }
-
-    func testEmptyProtectionKeepsUserDictionaryOnly() {
         let empty = Kana2Kanji.ZenzaiWordProtection()
-        XCTAssertFalse(empty.protects(Self.element("機械", "キカイ", metadata: .isLearned)))
-        XCTAssertTrue(empty.protects(Self.element("機械", "キカイ", metadata: .isFromUserDictionary)))
+        let cases: [(label: String, protection: Kana2Kanji.ZenzaiWordProtection, element: DicdataElement, expected: Bool)] = [
+            ("指定した学習語", Self.protection, Self.element("機械", "キカイ", metadata: .isLearned), true),
+            ("指定のない学習語", Self.protection, Self.element("機会", "キカイ", metadata: .isLearned), false),
+            ("指定と同じ表記の通常の語", Self.protection, Self.element("機械", "キカイ"), false),
+            ("ユーザ辞書の語", Self.protection, Self.element("機会", "キカイ", metadata: .isFromUserDictionary), true),
+            ("指定なしの学習語", empty, Self.element("機械", "キカイ", metadata: .isLearned), false),
+            ("指定なしのユーザ辞書の語", empty, Self.element("機械", "キカイ", metadata: .isFromUserDictionary), true),
+        ]
+        for (label, protection, element, expected) in cases {
+            XCTAssertEqual(protection.protects(element), expected, label)
+        }
     }
 
     // MARK: - 再試行
 
-    func testProtectedLearnedWordIsNotRetriedWithoutMemory() {
-        let candidate = Self.candidate([Self.element("機械", "キカイ", metadata: .isLearned)])
-        let constraint = Kana2Kanji.PrefixConstraint(Array("機会".utf8))
-        XCTAssertFalse(Kana2Kanji.retriesWithoutMemory(candidate, constraint: constraint, protection: Self.protection))
-    }
-
-    func testUnprotectedLearnedWordIsRetriedWithoutMemory() {
-        let candidate = Self.candidate([Self.element("機会", "キカイ", metadata: .isLearned)])
-        let constraint = Kana2Kanji.PrefixConstraint(Array("機械".utf8))
-        XCTAssertTrue(Kana2Kanji.retriesWithoutMemory(candidate, constraint: constraint, protection: Self.protection))
-        XCTAssertTrue(Kana2Kanji.retriesWithoutMemory(candidate, constraint: constraint, protection: Kana2Kanji.ZenzaiWordProtection()))
+    func testOnlyUnprotectedLearnedWordIsRetriedWithoutMemory() {
+        let cases: [(label: String, word: String, constraint: String, protection: Kana2Kanji.ZenzaiWordProtection, expected: Bool)] = [
+            ("保護する学習語", "機械", "機会", Self.protection, false),
+            ("指定のない学習語", "機会", "機械", Self.protection, true),
+            ("指定なし", "機会", "機械", Kana2Kanji.ZenzaiWordProtection(), true),
+        ]
+        for (label, word, constraint, protection, expected) in cases {
+            let candidate = Self.candidate([Self.element(word, "キカイ", metadata: .isLearned)])
+            let actual = Kana2Kanji.retriesWithoutMemory(candidate, constraint: .init(Array(constraint.utf8)), protection: protection)
+            XCTAssertEqual(actual, expected, label)
+        }
     }
 
     // MARK: - 評価で保護するトークンの範囲
@@ -55,22 +57,19 @@ final class HazkeyZenzaiProtectedLearnedWordTests: XCTestCase {
 
     // MARK: - 制約の引き継ぎ
 
-    func testProtectedLearnedWordIsNotCarriedIntoConstraint() {
-        let cache = Self.cache(evaluated: "いいきかい", elements: [
-            Self.element("いい", "イイ"),
-            Self.element("機械", "キカイ", metadata: .isLearned),
-        ])
-        let constraint = cache.getNewConstraint(for: Self.composingText("いいきかいだ"), userDictionary: [], protection: Self.protection)
-        XCTAssertEqual(constraint.constraint, Array("いい".utf8))
-    }
-
-    func testUnprotectedLearnedWordIsStillCarriedIntoConstraint() {
-        let cache = Self.cache(evaluated: "いいきかい", elements: [
-            Self.element("いい", "イイ"),
-            Self.element("機会", "キカイ", metadata: .isLearned),
-        ])
-        let constraint = cache.getNewConstraint(for: Self.composingText("いいきかいだ"), userDictionary: [], protection: Self.protection)
-        XCTAssertEqual(constraint.constraint, Array("いい機会".utf8))
+    func testOnlyProtectedLearnedWordIsCutFromConstraint() {
+        let cases: [(label: String, word: String, expected: String)] = [
+            ("保護する学習語は引き継がない", "機械", "いい"),
+            ("指定のない学習語は引き継ぐ", "機会", "いい機会"),
+        ]
+        for (label, word, expected) in cases {
+            let cache = Self.cache(evaluated: "いいきかい", elements: [
+                Self.element("いい", "イイ"),
+                Self.element(word, "キカイ", metadata: .isLearned),
+            ])
+            let constraint = cache.getNewConstraint(for: Self.composingText("いいきかいだ"), userDictionary: [], protection: Self.protection)
+            XCTAssertEqual(constraint.constraint, Array(expected.utf8), label)
+        }
     }
 
     /// 候補を持たない制約も、評価済みの読みの中で揃っていた保護する学習語の表記を含み得るので捨てる (ユーザ辞書の語と同じ)
@@ -86,29 +85,24 @@ final class HazkeyZenzaiProtectedLearnedWordTests: XCTestCase {
 
     // MARK: - 評価キャッシュのキー
 
-    /// 保護した要求で作った制約は、保護しない要求へ引き継がない (保護した語が評価されずに合格するのを防ぐ)
-    func testConstraintFromProtectedRequestIsNotCarriedWithoutProtection() {
+    /// 保護した要求で作成した制約は、保護が同じ要求へのみ引き継ぐ
+    ///
+    /// 保護しない要求へ引き継ぐと、保護した語が評価されずに合格し得るため
+    func testConstraintIsCarriedOnlyWhenProtectionIsUnchanged() {
         var cache = Self.cache(evaluated: "いいきかい", elements: [
             Self.element("いい", "イイ"),
             Self.element("機械", "キカイ", metadata: .isLearned),
         ])
         cache.wordProtection = Self.protection
-        let unprotected = Kana2Kanji.ZenzaiWordProtection()
-        let constraint = cache.adoptingWordProtection(unprotected)
-            .getNewConstraint(for: Self.composingText("いいきかいだ"), userDictionary: [], protection: unprotected)
-        XCTAssertEqual(constraint.constraint, [])
-    }
-
-    /// 保護が同じ要求では、従来どおり制約を引き継ぐ
-    func testConstraintIsCarriedWhenProtectionIsUnchanged() {
-        var cache = Self.cache(evaluated: "いいきかい", elements: [
-            Self.element("いい", "イイ"),
-            Self.element("機械", "キカイ", metadata: .isLearned),
-        ])
-        cache.wordProtection = Self.protection
-        let constraint = cache.adoptingWordProtection(Self.protection)
-            .getNewConstraint(for: Self.composingText("いいきかいだ"), userDictionary: [], protection: Self.protection)
-        XCTAssertEqual(constraint.constraint, Array("いい".utf8))
+        let cases: [(label: String, protection: Kana2Kanji.ZenzaiWordProtection, expected: String)] = [
+            ("保護しない要求", Kana2Kanji.ZenzaiWordProtection(), ""),
+            ("保護が同じ要求", Self.protection, "いい"),
+        ]
+        for (label, protection, expected) in cases {
+            let constraint = cache.adoptingWordProtection(protection)
+                .getNewConstraint(for: Self.composingText("いいきかいだ"), userDictionary: [], protection: protection)
+            XCTAssertEqual(constraint.constraint, Array(expected.utf8), label)
+        }
     }
 
     func testCandidateSegmentDistinguishesProtection() {
@@ -136,13 +130,7 @@ final class HazkeyZenzaiProtectedLearnedWordTests: XCTestCase {
     }
 
     private static func cache(evaluated reading: String, elements data: [DicdataElement]) -> Kana2Kanji.ZenzaiCache {
-        let candidate = Candidate(
-            text: data.map(\.word).joined(),
-            value: -20,
-            composingCount: .inputCount(reading.count),
-            lastMid: 100,
-            data: data
-        )
+        let candidate = Self.candidate(data)
         return Kana2Kanji.ZenzaiCache(
             Self.composingText(reading),
             constraint: Kana2Kanji.PrefixConstraint(Array(candidate.text.utf8)),

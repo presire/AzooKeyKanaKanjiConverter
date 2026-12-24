@@ -6,12 +6,12 @@ import SwiftUtils
 import XCTest
 
 final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
-    /// 読みに使う部品
+    /// 読みに使用する部品
     ///
-    /// 濁点を結合文字で書いたガ (正準等価) と、空の読みも含める
+    /// 濁点を結合文字で表したガ (正準等価) と、空の読みも含める
     private static let parts = ["ア", "カ", "ガ", "カ\u{3099}", "ン", "ー"]
 
-    /// 乱数で作った辞書と全ての問い合わせで、索引と全件走査の結果が一致する
+    /// 乱数で作成した辞書と全ての問い合わせで、索引と全件走査の結果が一致する
     func testIndexMatchesLinearScan() {
         var generator = SplitMix64(seed: 20261209)
         for _ in 0 ..< 20 {
@@ -33,46 +33,51 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
         }
     }
 
-    /// 半濁点の結合文字 (正準等価) は、合成済みの文字と同じ読みとして扱う
-    func testCombiningHandakutenMatchesLinearScan() {
-        let rubies = ["ハ\u{309A}", "パ", "ハ", "パン", "ハ\u{309A}ン"]
-        Self.assertMatchesLinearScan(rubies: rubies, queries: Self.queries(of: rubies, extra: ["ハ\u{309A}", "パ", "ハ", "パンパ", "ハ\u{309A}ン"]))
-    }
-
-    /// 結合ひらがなを含む読みと問い合わせ (カタカナへの変換後を含む) でも一致する
-    func testCombiningHiraganaMatchesLinearScan() {
+    /// 正準等価な結合文字や英字を含む読みでも、索引が全件走査と一致する
+    func testSpecialCharacterReadingsMatchLinearScan() {
+        let handakutenRubies = ["ハ\u{309A}", "パ", "ハ", "パン", "ハ\u{309A}ン"]
         let hiragana = ["か\u{3099}", "か\u{3099}く", "が"]
-        let rubies = hiragana + hiragana.map { String($0.toKatakana()) } + ["ガ", "ガク"]
-        let extra = ["か\u{3099}", "が", "ガ", "か\u{3099}くか\u{3099}", "ガクガ"]
-        let queries = Self.queries(of: rubies, extra: extra + extra.map { String($0.toKatakana()) })
-        Self.assertMatchesLinearScan(rubies: rubies, queries: queries)
-    }
-
-    /// 英字を含む読みでも一致する
-    func testLatinLettersMatchLinearScan() {
-        let rubies = ["ABC", "アB", "AB", "B", "abc", "ＡＢＣ"]
-        Self.assertMatchesLinearScan(rubies: rubies, queries: Self.queries(of: rubies, extra: ["ABCABC", "アBアB", "xABC", "ＡＢ"]))
-    }
-
-    /// 同じ開始位置で、長い語は評価済みの読みを越えて終わり、短い語は越えない場合も一致する
-    func testEarliestWordStartWithShortAndLongWordsAtSameStart() {
-        let rubies = ["アイ", "アイウエ", "ウエ", "エ"]
-        let reading = Array("アイウエオ")
-        let index = DynamicUserDictionaryIndex(rubies: rubies)
-        for evaluatedCount in 0 ... reading.count + 1 {
-            XCTAssertEqual(
-                index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
-                Self.linearWordStart(rubies, reading, evaluatedCount),
-                "\(evaluatedCount)"
-            )
+        let hiraganaRubies = hiragana + hiragana.map { String($0.toKatakana()) } + ["ガ", "ガク"]
+        let hiraganaExtra = ["か\u{3099}", "が", "ガ", "か\u{3099}くか\u{3099}", "ガクガ"]
+        let latinRubies = ["ABC", "アB", "AB", "B", "abc", "ＡＢＣ"]
+        let cases: [(label: String, rubies: [String], queries: Set<String>)] = [
+            // 半濁点の結合文字 (正準等価) は合成済みの文字と同じ読みとして扱う
+            ("半濁点の結合文字", handakutenRubies, Self.queries(of: handakutenRubies, extra: ["ハ\u{309A}", "パ", "ハ", "パンパ", "ハ\u{309A}ン"])),
+            // 結合ひらがなを含む読みと問い合わせ (カタカナへの変換後を含む) でも一致する
+            ("結合ひらがな", hiraganaRubies, Self.queries(of: hiraganaRubies, extra: hiraganaExtra + hiraganaExtra.map { String($0.toKatakana()) })),
+            // 英字を含む読みでも一致する
+            ("英字", latinRubies, Self.queries(of: latinRubies, extra: ["ABCABC", "アBアB", "xABC", "ＡＢ"])),
+        ]
+        for testCase in cases {
+            Self.assertMatchesLinearScan(rubies: testCase.rubies, queries: testCase.queries, label: testCase.label)
         }
-        // 開始位置0の短い語 (終端2) だけが評価済み以下で、長い語 (終端4) は越える
-        XCTAssertEqual(index.earliestWordStart(in: reading, completedAfter: 2), 0)
-        XCTAssertEqual(index.earliestWordStart(in: reading, completedAfter: 3), 0)
-        XCTAssertNil(index.earliestWordStart(in: reading, completedAfter: 4))
     }
 
-    /// 辞書語と保護学習語の開始位置は、前にある方を使い、連結した配列の全件走査と一致する
+    /// 終端が評価済みの読みを越える語のうち、最も前の開始位置を返す
+    ///
+    /// 同じ開始位置に長い語と短い語がある場合も、語の終端が評価済みの読みを越えるかで判定する
+    func testEarliestWordStartRespectsCompletedAfter() {
+        let cases: [(rubies: [String], reading: String, expected: [(evaluatedCount: Int, start: Int?)])] = [
+            // 開始位置0の短い語 (終端2) のみが評価済み以下で、長い語 (終端4) は越える
+            (["アイ", "アイウエ", "ウエ", "エ"], "アイウエオ", [(evaluatedCount: 2, start: 0), (evaluatedCount: 3, start: 0), (evaluatedCount: 4, start: nil)]),
+            (["マトウ", "トウ"], "マトウゾウ", [(evaluatedCount: 0, start: 0), (evaluatedCount: 2, start: 0), (evaluatedCount: 3, start: nil)]),
+        ]
+        for testCase in cases {
+            let reading = Array(testCase.reading)
+            let index = DynamicUserDictionaryIndex(rubies: testCase.rubies)
+            for evaluatedCount in 0 ... reading.count + 1 {
+                XCTAssertEqual(
+                    index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
+                    Self.linearWordStart(testCase.rubies, reading, evaluatedCount), "\(testCase.rubies) \(evaluatedCount)"
+                )
+            }
+            for (evaluatedCount, start) in testCase.expected {
+                XCTAssertEqual(index.earliestWordStart(in: reading, completedAfter: evaluatedCount), start, "\(testCase.rubies) \(evaluatedCount)")
+            }
+        }
+    }
+
+    /// 辞書語と保護学習語の開始位置は、前にある方を使用し、連結した配列の全件走査と一致する
     func testDictionaryAndLearnedWordStartMatchesConcatenatedLinearScan() {
         let reading = Array("アイウエオカキク")
         let cases: [(dictionary: [String], learned: [String])] = [
@@ -82,7 +87,7 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
             (["イウ"], ["エオ", "キク"]),
             // 同じ位置で始まる
             (["ウエ"], ["ウエオ"]),
-            // 片方だけ該当する
+            // 片方のみ該当する
             (["ン"], ["オカ"]),
             ([], ["オカ"]),
             (["オカ"], []),
@@ -93,7 +98,7 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
             let learnedElements = learned.map { Self.element("", $0) }
             let combined = (dictionary + learned).map { Self.element("", $0) }
             for evaluatedCount in 0 ... reading.count + 1 {
-                // zenzai.swift の getReplaceableConstraint 内 wordStart(completedAfter:) と同じ式
+                // zenzai.swiftのgetReplaceableConstraint内wordStart(completedAfter:)と同じ式
                 let starts = [
                     index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
                     Kana2Kanji.ZenzaiCache.userDictionaryWordStart(in: reading, completedAfter: evaluatedCount, userDictionary: learnedElements),
@@ -105,22 +110,13 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
         }
     }
 
-    /// 重なる前方一致を複数渡しても、同じ要素は1回だけ元の順で返す
+    /// 重なる前方一致を複数渡しても、同じ要素は1回のみ元の順で返す
     func testPrefixMatchAnyOfRemovesDuplicatesInOriginalOrder() {
         let index = DynamicUserDictionaryIndex(rubies: ["バンゴウ", "バ", "バングミ", "ラン"])
         XCTAssertEqual(index.prefixMatchIndices(anyOf: ["バ", "バン", "ラ"]), [0, 1, 2, 3])
     }
 
-    /// 終端が評価済みの読みを越える語のうち、最も前の開始位置を返す
-    func testEarliestWordStartRespectsCompletedAfter() {
-        let index = DynamicUserDictionaryIndex(rubies: ["マトウ", "トウ"])
-        let reading = Array("マトウゾウ")
-        XCTAssertEqual(index.earliestWordStart(in: reading, completedAfter: 0), 0)
-        XCTAssertEqual(index.earliestWordStart(in: reading, completedAfter: 2), 0)
-        XCTAssertNil(index.earliestWordStart(in: reading, completedAfter: 3))
-    }
-
-    /// 注入し直すと索引も作り直し、空を注入すると何も見つからない
+    /// 再注入すると索引も再作成し、空を注入すると何も見つからない
     func testImportRebuildsIndex() throws {
         let store = DicdataStore(dictionaryURL: FileManager.default.temporaryDirectory)
         let state = store.prepareState()
@@ -142,7 +138,7 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
         DicdataElement(word: word, ruby: ruby, cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: -5)
     }
 
-    /// 読みの全ての接頭辞と、追加の問い合わせを合わせた問い合わせの集合
+    /// 読みの全ての接頭辞と追加の問い合わせを合わせた集合
     private static func queries(of rubies: [String], extra: [String]) -> Set<String> {
         var queries: Set<String> = [""]
         queries.formUnion(extra)
@@ -156,22 +152,23 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
     }
 
     /// 索引の全ての検索が、全件走査と同じ結果を返すことを確かめる
-    private static func assertMatchesLinearScan(rubies: [String], queries: Set<String>, file: StaticString = #filePath, line: UInt = #line) {
+    private static func assertMatchesLinearScan(rubies: [String], queries: Set<String>, label: String = "", file: StaticString = #filePath, line: UInt = #line) {
         let index = DynamicUserDictionaryIndex(rubies: rubies)
+        let messagePrefix = label.isEmpty ? "" : "\(label) "
         for query in queries {
-            XCTAssertEqual(index.exactMatchIndices(query), Self.indices(rubies) { $0 == query }, query, file: file, line: line)
-            XCTAssertEqual(index.prefixMatchIndices(query), Self.indices(rubies) { $0.hasPrefix(query) }, query, file: file, line: line)
+            XCTAssertEqual(index.exactMatchIndices(query), Self.indices(rubies) { $0 == query }, messagePrefix + query, file: file, line: line)
+            XCTAssertEqual(index.prefixMatchIndices(query), Self.indices(rubies) { $0.hasPrefix(query) }, messagePrefix + query, file: file, line: line)
             XCTAssertEqual(
                 index.hasLongerReading(withPrefix: query),
                 rubies.contains { $0.count > query.count && $0.hasPrefix(query) },
-                query,
+                messagePrefix + query,
                 file: file,
                 line: line
             )
             XCTAssertEqual(
                 index.longestPrefixMatchCount(Array(query)),
                 Self.linearLongestPrefixMatchCount(rubies, Array(query)),
-                query,
+                messagePrefix + query,
                 file: file,
                 line: line
             )
@@ -180,7 +177,7 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
                 XCTAssertEqual(
                     index.earliestWordStart(in: reading, completedAfter: evaluatedCount),
                     Self.linearWordStart(rubies, reading, evaluatedCount),
-                    "\(query) \(evaluatedCount)",
+                    messagePrefix + "\(query) \(evaluatedCount)",
                     file: file,
                     line: line
                 )
@@ -190,6 +187,7 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
         XCTAssertEqual(
             index.prefixMatchIndices(anyOf: anyOf),
             Self.indices(rubies) { ruby in anyOf.contains { ruby.hasPrefix($0) } },
+            messagePrefix + "\(anyOf)",
             file: file,
             line: line
         )
@@ -199,7 +197,7 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
         rubies.indices.filter { predicate(rubies[$0]) }.map { Int32($0) }
     }
 
-    /// 索引化する前の longestDynamicUserDictPrefixMatchCount と同じ処理
+    /// 索引化する前のlongestDynamicUserDictPrefixMatchCountと同じ処理
     private static func linearLongestPrefixMatchCount(_ rubies: [String], _ characters: [Character]) -> Int {
         var longest = 0
         for ruby in rubies {
@@ -208,7 +206,7 @@ final class HazkeyDynamicUserDictionaryIndexTests: XCTestCase {
         return longest
     }
 
-    /// 索引化する前の ZenzaiCache.userDictionaryWordStart と同じ処理
+    /// 索引化する前のZenzaiCache.userDictionaryWordStartと同じ処理
     private static func linearWordStart(_ rubies: [String], _ reading: [Character], _ evaluatedCount: Int) -> Int? {
         let elements = rubies.map { element("", $0) }
         return Kana2Kanji.ZenzaiCache.userDictionaryWordStart(in: reading, completedAfter: evaluatedCount, userDictionary: elements)

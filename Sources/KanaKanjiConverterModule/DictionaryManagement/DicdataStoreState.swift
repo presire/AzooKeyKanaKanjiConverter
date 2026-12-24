@@ -2,16 +2,13 @@ import Foundation
 import SwiftUtils
 
 package final class DicdataStoreState {
-    /// 辞書の置き場と補助辞書の一覧を持った状態を作る
+    /// 辞書の置き場と補助辞書の一覧を持った状態を作成する
     ///
     /// - Parameters:
     ///   - dictionaryURL: システム辞書の置き場
     ///   - supplementalSourceIDs: DicdataStoreへ登録した補助辞書のID (宣言順)
-    /// 辞書の置き場と補助辞書の一覧を持った状態を作る
     ///
-    /// - Parameters:
-    ///   - dictionaryURL: システム辞書の置き場
-    ///   - supplementalSourceIDs: DicdataStoreへ登録した補助辞書のID (宣言順)
+    /// - Note: [Hazkey Community Patch]
     init(dictionaryURL: URL, supplementalSourceIDs: [String] = []) {
         self.learningMemoryManager = LearningManager(dictionaryURL: dictionaryURL)
         self.supplementalSourceIDs = supplementalSourceIDs
@@ -21,9 +18,9 @@ package final class DicdataStoreState {
     private(set) var dynamicUserDictionary: [DicdataElement] = []
     private(set) var dynamicUserShortcuts: [DicdataElement] = []
     // [Hazkey Community Patch]
-    /// dynamicUserDictionaryの読みの索引
+    /// 動的ユーザ辞書の読みの索引
     ///
-    /// importDynamicUserDictionary(_:shortcuts:)で配列と同時に作り直す
+    /// importDynamicUserDictionary(_:shortcuts:)で配列と同時に再作成する
     private(set) var dynamicUserDictionaryIndex = DynamicUserDictionaryIndex()
     var learningMemoryManager: LearningManager
 
@@ -44,18 +41,24 @@ package final class DicdataStoreState {
     /// DicdataStoreへ登録した補助辞書のIDを宣言順に持つ
     ///
     /// 実行時の有効無効はこの一覧を変えずにID別のフラグで切り替える
+    ///
+    /// - Note: [Hazkey Community Patch]
     private let supplementalSourceIDs: [String]
     /// 補助辞書ごとの有効フラグをID別に持つ
     ///
     /// 未設定のIDは有効として扱う
+    ///
+    /// - Note: [Hazkey Community Patch]
     private var supplementalDictionaryEnabledByID: [String: Bool] = [:]
     private var staticConversionCacheEligibility: Bool?
 
     /// 先頭の補助辞書のIDを返す
     ///
-    /// 旧来の単一辞書用の互換窓口が操作対象を見つけるために使う
+    /// 旧来の単一辞書用の互換窓口が操作対象を見つけるために使用する
     ///
     /// - Returns: 先頭ソースのID、未登録の場合はnil
+    ///
+    /// - Note: [Hazkey Community Patch]
     var firstSupplementalSourceID: String? {
         self.supplementalSourceIDs.first
     }
@@ -66,6 +69,8 @@ package final class DicdataStoreState {
     ///
     /// - Parameter id: 補助辞書のID
     /// - Returns: 有効な場合はtrue
+    ///
+    /// - Note: [Hazkey Community Patch]
     func isSupplementalDictionaryEnabled(_ id: String) -> Bool {
         self.supplementalDictionaryEnabledByID[id] ?? true
     }
@@ -78,6 +83,8 @@ package final class DicdataStoreState {
     ///   - enabled: 有効にする場合はtrue
     ///   - id: 補助辞書のID
     /// - Returns: 更新した場合はtrue、未知のIDの場合はfalse
+    ///
+    /// - Note: [Hazkey Community Patch]
     @discardableResult
     func updateSupplementalDictionaryEnabled(_ enabled: Bool, for id: String) -> Bool {
         guard self.supplementalSourceIDs.contains(id) else {
@@ -85,18 +92,6 @@ package final class DicdataStoreState {
         }
         self.supplementalDictionaryEnabledByID[id] = enabled
         return true
-    }
-
-    /// 先頭の補助辞書の有効フラグを更新する互換窓口
-    ///
-    /// 旧来の単一辞書用の呼び出しを先頭ソースへの操作として受け付ける
-    ///
-    /// - Parameter enabled: 有効にする場合はtrue
-    func updateSupplementalDictionaryEnabled(_ enabled: Bool) {
-        guard let firstID = self.supplementalSourceIDs.first else {
-            return
-        }
-        self.updateSupplementalDictionaryEnabled(enabled, for: firstID)
     }
 
     func updateUserDictionaryURL(_ newURL: URL, forceReload: Bool) {
@@ -131,11 +126,11 @@ package final class DicdataStoreState {
 
     /// 永続学習メモリのLOUDSを読み込んで共有のキャッシュに置く
     ///
-    /// 変換経路のmemory問い合わせと永続エントリのポイント照会が同じキャッシュと
-    ///
-    /// 同じ無効化を使うための単一の入口
+    /// 変換経路の学習データの問い合わせと永続エントリのポイント照会が同じキャッシュと同じ無効化を共有するための単一の入口
     ///
     /// - Returns: 読み込めた場合はLOUDS、存在しない場合はnil
+    ///
+    /// - Note: [Hazkey Community Patch]
     func loadMemoryLOUDSIfNeeded() -> LOUDS? {
         if self.memoryHasLoaded {
             return self.memoryLOUDS
@@ -220,9 +215,11 @@ package final class DicdataStoreState {
         self.memoryHasLoaded = false
     }
 
-    /// 未保存の学習データを永続化し、保存が起きた場合だけmemoryのLOUDSキャッシュを捨てる
+    /// 未保存の学習データを永続化し、保存が起きた場合のみ学習データのLOUDSキャッシュを捨てる
     ///
     /// - Throws: 学習データの保存に失敗した場合は書き込み時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     func saveMemory() throws {
         if try self.learningMemoryManager.save() {
             self.resetMemoryLOUDSCache()
@@ -239,19 +236,21 @@ package final class DicdataStoreState {
         self.resetMemoryLOUDSCache()
     }
 
-    /// 読みと表記と品詞IDが一致する学習エントリだけを正確に削除する
+    /// 読みと表記と品詞IDが一致する学習エントリのみを正確に削除する
     ///
-    /// 表記だけが一致する別品詞の語は残る
+    /// 表記のみが一致する別品詞の語は残る
     ///
     /// - Parameter target: 削除対象の読みと表記と品詞ID
     /// - Throws: 学習データの保存に失敗した場合は書き込み時のエラー
-    /// - Note: 学習を更新しない設定でも永続化済みの学習は変換に使われるため、明示的な削除は学習種別によらず実行する
+    /// - Note: 学習を更新しない設定でも永続化済みの学習は変換に使用されるため、明示的な削除は学習種別によらず実行する
+    ///
+    /// - Note: [Hazkey Community Patch]
     func forgetLearningMemory(exactly target: LearningMemoryKey) throws {
         try self.learningMemoryManager.forgetLearningMemory(exactly: target)
         self.resetMemoryLOUDSCache()
     }
 
-    /// 永続化済み学習メモリを指定範囲だけ列挙する
+    /// 永続化済み学習メモリを指定範囲のみ列挙する
     ///
     /// 末尾まで走査して件数の整合性を確認するため、呼び出し回数が増えると全体で計算量が二乗で増える
     ///
@@ -260,17 +259,21 @@ package final class DicdataStoreState {
     ///   - limit: 取得する上限件数
     /// - Returns: 指定範囲のエントリと総件数と次の開始位置
     /// - Throws: メタデータやシャードが壊れている場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     func learningMemoryEntries(offset: Int, limit: Int) throws -> LearningMemoryPage {
         try self.learningMemoryManager.learningMemoryEntries(offset: offset, limit: limit)
     }
 
     /// 永続化済み学習メモリを先頭から上限まで1回の走査で取得する
     ///
-    /// 学習履歴の選択削除ダイアログが全件取得に使う入口で、上限に達した時点で走査を打ち切る
+    /// 学習履歴の選択削除ダイアログが全件取得に使用する入口で、上限に達した時点で走査を打ち切る
     ///
     /// - Parameter limit: 取得する上限件数
     /// - Returns: 先頭からのエントリと総件数と次の開始位置
     /// - Throws: メタデータやシャードが壊れている場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     func learningMemoryEntriesSinglePass(limit: Int) throws -> LearningMemoryPage {
         try self.learningMemoryManager.learningMemoryEntriesSinglePass(limit: limit)
     }
@@ -279,13 +282,15 @@ package final class DicdataStoreState {
     ///
     /// 全件列挙ではなく読みごとのポイント照会で求めるため、候補注釈や個別削除が高速に動作する
     ///
-    /// 一時記憶は参照せず、永続化済みの内容だけを見る
+    /// 一時記憶は参照せず、永続化済みの内容のみを見る
     ///
-    /// 一時記憶は pendingLearningMemoryKeys(exactReadings:) で取得する
+    /// 一時記憶はpendingLearningMemoryKeys(exactReadings:)で取得する
     ///
     /// - Parameter exactReadings: 完全一致で探す読みの一覧
     /// - Returns: 読みと表記と品詞IDのキーの一覧
     /// - Throws: 学習データの置き場が無い場合や停止中の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     func persistedLearningMemoryKeys(exactReadings: [String]) throws -> [PersistedLearningMemoryKey] {
         guard let memoryURL = self.memoryURL else {
             throw LearningMemoryEnumerationError.memoryDirectoryUnavailable
@@ -307,10 +312,12 @@ package final class DicdataStoreState {
 
     /// 一時記憶から指定した読みに完全一致する学習エントリのキーを取得する
     ///
-    /// 永続化前の未確定の学習だけを対象とし、ディスクの読み出しは行わない
+    /// 永続化前の未確定の学習のみを対象とし、ディスクの読み出しは行わない
     ///
     /// - Parameter exactReadings: 完全一致で探す読みの一覧
     /// - Returns: 読みと表記と品詞IDのキーの一覧
+    ///
+    /// - Note: [Hazkey Community Patch]
     func pendingLearningMemoryKeys(exactReadings: [String]) -> [PersistedLearningMemoryKey] {
         self.learningMemoryManager.pendingLearningMemoryKeys(exactReadings: exactReadings)
     }

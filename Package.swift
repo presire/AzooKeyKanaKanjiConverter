@@ -160,12 +160,14 @@ neuralDependencies.append(.target(name: "ZenzBackend", condition: .when(platform
 #endif
 #if os(Linux) || os(Windows)
 // [Hazkey Community Patch]
-// hazkeyのZenzContextはllama.cppを直接呼び出し、GGMLデバイス選択・Vulkanバックエンド読込・
-// CPUスレッドプール・モデルメタデータ (jinen判定)・rich logits再利用を使う。
-// 上流のCZenzBackend (azk_neural_api_v1) はこれらを提供せず、backend.cも旧llama.cpp API
-// (llama_kv_cache_seq_*、flash_attn、use_mmap) に依存して現行の llama.cpp pin ではビルドできないため、
-// Linux/WindowsではCZenzBackendをビルドせず、従来どおりKanaKanjiConverterModuleからllama.cppへ直接依存する。
-// NeuralRuntime.swiftはHazkeyDirectLlamaが定義されているときNeuralTokenの定義だけを残す。
+// Hazkey CommunityのZenzContextは、llama.cppを直接呼び出し、
+// GGMLデバイス選択・Vulkanバックエンドの読み込み・CPUスレッドプール・モデルメタデータ (jinen判定)・候補一覧用の評価で得たロジットの再利用を使用する
+//
+// 上流のCZenzBackend (azk_neural_api_v1) はこれらを提供せず、
+// backend.cも旧llama.cpp API (llama_kv_cache_seq_*、flash_attn、use_mmap) に依存するため、現在固定しているllama.cppのリビジョンではビルドできない
+// Linux/Windowsでは、CZenzBackendをビルドせず、従来どおりKanaKanjiConverterModuleからllama.cppへ直接依存する
+//
+// NeuralRuntime.swiftは、HazkeyDirectLlamaが定義されている時NeuralTokenの定義のみを残す
 targets.append(.systemLibrary(name: "llama.cpp"))
 neuralDependencies = [.target(name: "llama.cpp", condition: .when(traits: zenzTraits))]
 swiftSettings.append(.define("HazkeyDirectLlama"))

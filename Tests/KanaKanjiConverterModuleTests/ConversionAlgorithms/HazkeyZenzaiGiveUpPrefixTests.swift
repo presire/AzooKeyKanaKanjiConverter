@@ -2,7 +2,7 @@
 import XCTest
 
 // [Hazkey Community Patch]
-/// モデルの制約を満たす候補を作れずに探索を打ち切った場合の、次の入力への引き継ぎを検証する
+/// モデルの制約を満たす候補を作成できずに探索を打ち切った場合の、次の入力への引き継ぎを検証する
 final class HazkeyZenzaiGiveUpPrefixTests: XCTestCase {
     private static func element(_ word: String, _ ruby: String) -> DicdataElement {
         DicdataElement(word: word, ruby: ruby, cid: CIDData.一般名詞.cid, mid: 100, value: -10)
@@ -48,7 +48,7 @@ final class HazkeyZenzaiGiveUpPrefixTests: XCTestCase {
         XCTAssertEqual(accepted("京は"), nil)
     }
 
-    /// Jinenの制約はNFKC正規化後の表記で比べ、固定した先頭は元の表記で比べる
+    /// Jinenの制約はNFKC正規化後の表記で比べ、固定表記は元の表記で比べる
     func testAcceptedPrefixNormalizesJinenConstraint() {
         let candidate = Self.candidate([("Ａ", "エー"), ("㌔", "キロ"), ("雨", "アメ")])
         func accepted(_ constraint: String, fixed: String = "") -> [String]? {

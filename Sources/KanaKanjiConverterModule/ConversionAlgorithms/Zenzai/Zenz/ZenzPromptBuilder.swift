@@ -64,6 +64,8 @@ enum ZenzPromptBuilder {
     ///   - versionDependentConfig: Zenzaiのバージョン依存設定
     ///   - alwaysEmitContextTag: 左文脈が空の場合でもコンテキストタグU+EE02を常に出力するかどうか
     /// - Returns: 構築したプロンプト文字列 (非対応バージョンではnil)
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func inputPredictionPrompt(
         leftSideContext: String,
         composingText: String,
@@ -108,6 +110,8 @@ enum ZenzPromptBuilder {
     ///   - versionDependentConfig: Zenzaiのバージョン依存設定
     ///   - alwaysEmitContextTag: v3モードで左文脈が空の場合でもコンテキストタグU+EE02を常に出力するかどうか
     /// - Returns: 構築したプロンプト文字列
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func candidateEvaluationPrompt(
         input: String,
         inputCursorPosition: Int? = nil,
@@ -171,9 +175,10 @@ enum ZenzPromptBuilder {
     /// 条件・左文脈・右文脈と入力タグU+EE00までを接頭辞とする
     ///
     /// - Parameter prompt: 評価用プロンプト
-    /// - Returns: 入力タグまでの文字列 (入力タグが無いときはnil)
+    /// - Returns: 入力タグまでの文字列 (入力タグが無い時はnil)
     ///
-    /// - Note: [Hazkey Community Patch] Nagamochiの固定接頭辞のチェックポイント
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの固定接頭辞のチェックポイント
     static func recurrentStablePrefix(of prompt: String) -> String? {
         guard let range = prompt.range(of: inputTag) else {
             return nil

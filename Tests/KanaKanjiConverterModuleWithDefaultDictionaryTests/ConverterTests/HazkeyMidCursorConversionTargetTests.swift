@@ -4,8 +4,8 @@ import Foundation
 import XCTest
 
 // [Hazkey Community Patch]
-// Zenzai要求中でカーソル途中の変換をカーソルまでの読みで後処理することの回帰テストをまとめる
-// 実モデルは使わず、SharedZenzModelCacheのmodelConstructorを常に失敗する差し替えで非Zenzai経路へのフォールバックを再現する
+// Zenzai要求中にカーソル途中の変換をカーソルまでの読みで後処理することの回帰テストをまとめる
+// 実モデルは使用せず、SharedZenzModelCacheのモデル構築の差し替え口を常に失敗させて非Zenzai経路へのフォールバックを再現する
 // llama-mockのモデル読込はfatalErrorになるため
 /// Zenzai要求中のカーソル途中変換の回帰テストをまとめる
 ///
@@ -28,13 +28,13 @@ final class HazkeyMidCursorConversionTargetTests: XCTestCase {
 
     /// モデル構築を製品の初期化子へ戻す
     ///
-    /// 他のテストへ差し替えが漏れないようにする
+    /// 他のテストへ差し替えを持ち越さない
     override func tearDown() {
         SharedZenzModelCache.modelConstructor = SharedZenzModel.init
         super.tearDown()
     }
 
-    /// カーソル途中の入力を作る
+    /// カーソル途中の入力を作成する
     ///
     /// にほんごのカーソルを2文字戻し、カーソルまでの読みをにほにする
     private func midCursorComposingText() -> ComposingText {
@@ -44,16 +44,16 @@ final class HazkeyMidCursorConversionTargetTests: XCTestCase {
         return c
     }
 
-    /// カーソル末尾の入力を作る
+    /// カーソル末尾の入力を作成する
     ///
-    /// 全文変換の対照条件に使う
+    /// 全文変換の対照条件に使用する
     private func endCursorComposingText() -> ComposingText {
         var c = ComposingText()
         c.insertAtCursorPosition("にほんご", inputStyle: .direct)
         return c
     }
 
-    /// Zenzai有効の変換モードを作る
+    /// Zenzai有効の変換モードを作成する
     ///
     /// 重みパスは実在しなくてもよく、差し替えの失敗でフォールバックに入る
     ///
@@ -65,7 +65,7 @@ final class HazkeyMidCursorConversionTargetTests: XCTestCase {
         )
     }
 
-    /// 検証用の変換要求を作る
+    /// 検証用の変換要求を作成する
     ///
     /// Zenzai条件以外は固定し、学習や誤字訂正の影響を除く
     ///
@@ -93,7 +93,7 @@ final class HazkeyMidCursorConversionTargetTests: XCTestCase {
         )
     }
 
-    /// モデル読込失敗時はカーソルまでの読みだけを変換することを検証する (a)
+    /// モデル読込失敗時はカーソルまでの読みのみを変換することを検証する (a)
     ///
     /// 候補の読みがカーソル位置を超えず、カーソルまでの読みの新規変換と一致する
     func testZenzaiRequestWithMidCursorConvertsOnlyTheCursorPrefixWhenModelFailsToLoad() {
@@ -180,9 +180,9 @@ final class HazkeyMidCursorConversionTargetTests: XCTestCase {
         )
     }
 
-    /// 指定した読みのComposingTextを作る
+    /// 指定した読みのComposingTextを作成する
     ///
-    /// 部分確定後の接尾辞編集の再現に使う
+    /// 部分確定後の接尾辞編集の再現に使用する
     ///
     /// - Parameter string: カーソル末尾に挿入する読み
     /// - Returns: 指定した読みを持つComposingText
@@ -203,12 +203,12 @@ final class HazkeyMidCursorConversionTargetTests: XCTestCase {
         XCTAssertFalse(first.mainResults.isEmpty, "前提: 全文の変換候補が空であってはならない")
         // 部分確定を再現する: 先頭候補を確定状態として積む
         converter.setCompletedData(first.mainResults[0])
-        // Zenzai由来ラティスが残っている状態を再現する (実モデルは使えないため印だけ立てる)。
+        // Zenzai由来ラティスが残っている状態を再現する (実モデルは使用できないため印のみ立てる)
         converter.updateCurrentSessionState { $0.latticeIsFromZenzai = true }
-        // フォールバック再構築: 非Zenzai要求で編集済み入力を変換する。
+        // フォールバック再構築: 非Zenzai要求で編集済み入力を変換する
         let truncated = composingText("わたしはがくせい")
         _ = converter.requestCandidates(truncated, options: options)
-        // 次の編集は再構築後入力の接尾辞であり、古い確定状態が残っているとafterComplete経路に入る
+        // 次の編集は再構築後入力の接尾辞であり、古い確定状態が残っていると文節確定後の経路に入る
         let final = composingText("はがくせい")
         let actual = converter.requestCandidates(final, options: options)
 
@@ -228,22 +228,22 @@ final class HazkeyMidCursorConversionTargetTests: XCTestCase {
 
     /// 変換対象選択の純関数の対応表を検証する (d)
     ///
-    /// Zenzai要求ありとカーソル途中の組み合わせだけがカーソルまでの読みになり、他は全文になる
+    /// Zenzai要求ありとカーソル途中の組み合わせのみがカーソルまでの読みになり、他は全文になる
     func testPureConversionTargetSelection() {
         let midCursor = midCursorComposingText()
         let endCursor = endCursorComposingText()
 
-        // Zenzai要求あり + カーソル途中 → カーソルまでの読み
+        // Zenzai要求ありかつカーソル途中の場合はカーソルまでの読み
         XCTAssertEqual(
             Kana2Kanji.hazkeyConversionTarget(for: midCursor, zenzaiRequested: true),
             midCursor.prefixToCursorPosition()
         )
-        // Zenzai要求なし → 全文 (カーソル位置は問わない)
+        // Zenzai要求なしの場合は全文 (カーソル位置は問わない)
         XCTAssertEqual(
             Kana2Kanji.hazkeyConversionTarget(for: midCursor, zenzaiRequested: false),
             midCursor
         )
-        // カーソル末尾 → 全文 (isAtEndIndexで全文がそのまま返る)
+        // カーソルが末尾にある場合は全文がそのまま返る
         XCTAssertEqual(
             Kana2Kanji.hazkeyConversionTarget(for: endCursor, zenzaiRequested: true),
             endCursor

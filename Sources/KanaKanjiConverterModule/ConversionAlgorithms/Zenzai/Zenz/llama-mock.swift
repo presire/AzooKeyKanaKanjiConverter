@@ -1,5 +1,6 @@
+// [Hazkey Community Patch]
 #if !Zenzai && !ZenzaiCPU
-// Zenzaiが有効でない場合、このMock実装を有効化する
+// Zenzaiが有効でない場合、このモック実装を有効化する
 private func unimplemented<T>() -> T {
     fatalError("unimplemented")
 }
@@ -48,11 +49,11 @@ package func llama_model_default_params() -> llama_model_params { unimplemented(
 package func llama_model_get_vocab(_: llama_model) -> llama_vocab? { unimplemented() }
 /// モデルのメタデータ文字列を読む (実llama.cppの同名関数に対応するモック)
 ///
-/// traitなしビルドでもGGUFのgeneral.architecture判定を含むコードをコンパイルするために用意する
+/// トレイトなしのビルドでもGGUFのgeneral.architecture判定を含むコードをコンパイルするために用意する
 package func llama_model_meta_val_str(_: llama_model, _: UnsafePointer<CChar>, _: UnsafeMutablePointer<CChar>, _: Int) -> Int32 { unimplemented() }
 
 package func llama_model_load_from_file(_: String, _: llama_model_params) -> llama_model? { unimplemented() }
-/// モデルが再帰型 (RWKV-7など) かどうかを返す (実llama.cppの同名関数に対応するモック)
+/// モデルが再帰型 (RWKV-7等) かどうかを返す (実llama.cppの同名関数に対応するモック)
 package func llama_model_is_recurrent(_: llama_model) -> Bool { unimplemented() }
 
 /// llama.cppのKVキャッシュメモリを指す型 (実llama.cppの同名型に対応するモック)
@@ -68,19 +69,23 @@ package func llama_memory_seq_cp(_: llama_memory_t?, _: llama_seq_id, _: llama_s
 ///
 /// 実llama.cppと同じくllama_posを返し、空のシーケンスを表す-1を既定値にする
 ///
-/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+/// - Note: [Hazkey Community Patch]
+///   Nagamochiの訂正履歴 (Linux)
 package func llama_memory_seq_pos_max(_: llama_memory_t?, _: llama_seq_id) -> llama_pos { -1 }
-/// シーケンスの状態の保存に要るバイト数を返す (実llama.cppの同名関数に対応するモック)
+/// シーケンスの状態の保存に必要なバイト数を返す (実llama.cppの同名関数に対応するモック)
 ///
-/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+/// - Note: [Hazkey Community Patch]
+///   Nagamochiの訂正履歴 (Linux)
 package func llama_state_seq_get_size(_: llama_context, _: llama_seq_id) -> Int { 0 }
 /// シーケンスの状態をバッファへ書き出す (実llama.cppの同名関数に対応するモック)
 ///
-/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+/// - Note: [Hazkey Community Patch]
+///   Nagamochiの訂正履歴 (Linux)
 package func llama_state_seq_get_data(_: llama_context, _: UnsafeMutablePointer<UInt8>?, _: Int, _: llama_seq_id) -> Int { 0 }
 /// バッファからシーケンスの状態を読み込む (実llama.cppの同名関数に対応するモック)
 ///
-/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+/// - Note: [Hazkey Community Patch]
+///   Nagamochiの訂正履歴 (Linux)
 package func llama_state_seq_set_data(_: llama_context, _: UnsafePointer<UInt8>?, _: Int, _: llama_seq_id) -> Int { 0 }
 
 package struct llama_batch {

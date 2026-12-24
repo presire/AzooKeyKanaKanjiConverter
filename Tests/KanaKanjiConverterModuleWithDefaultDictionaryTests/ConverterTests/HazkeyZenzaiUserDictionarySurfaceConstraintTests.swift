@@ -7,10 +7,10 @@ import XCTest
 // Zenzaiの評価で受け入れたユーザ辞書の語が、不合格の後の下書きし直しでも残ることを検証する
 // 評価はモデル用に正規化した表記 (jinenのNFKC、zenzの空白の置換) で行うが、ラティスは語の元の表記を制約と照合する
 // 評価が返す制約でユーザ辞書の語の範囲を元の表記へ戻さないと、その語を含む経路が制約を満たせない
-/// ユーザ辞書の語を含む下書きが不合格になった時の、制約付きの下書きし直しを検証する
+/// ユーザ辞書の語を含む下書きが不合格になった時に行う制約付きの下書きし直しを検証する
 ///
-/// 制約は `ZenzCandidateEvaluator.userDictionaryProtection(...)` で作り、`review(...)` と同じ
-/// `Kana2Kanji.normalizedZenzConstraint(...)` を通して `kana2lattice_all_with_prefix_constraint` へ渡す
+/// 制約はZenzCandidateEvaluator.userDictionaryProtection(...)で作成し、review(...)と同じ
+/// Kana2Kanji.normalizedZenzConstraint(...)を通してkana2lattice_all_with_prefix_constraintへ渡す
 final class HazkeyZenzaiUserDictionarySurfaceConstraintTests: XCTestCase {
     private func composingText(_ reading: String) -> ComposingText {
         var c = ComposingText()
@@ -22,7 +22,7 @@ final class HazkeyZenzaiUserDictionarySurfaceConstraintTests: XCTestCase {
         DicdataElement(word: word, ruby: ruby, cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10, metadata: metadata)
     }
 
-    /// 下書き `data` の評価で、先頭 `acceptedTokenCount` 個のトークンを受け入れた後にモデルが `modelPiece` を求めた時の制約
+    /// 下書きの語列の評価で、先頭から指定数のトークンを受け入れた後にモデルが求めたトークンの文字列を使用する時の制約
     private func fixRequiredConstraint(
         data: [DicdataElement],
         tokens: [String],
@@ -55,7 +55,7 @@ final class HazkeyZenzaiUserDictionarySurfaceConstraintTests: XCTestCase {
         return result.result.getCandidateData().map(kanaKanji.processClauseCandidate).map(\.text)
     }
 
-    /// jinen: ㍻ (UD) の後の 機械 が不合格になり、モデルが 機会 を求める
+    /// jinenでは、ユーザ辞書の㍻の後の機械が不合格になり、モデルが機会を求める
     func testRedraftKeepsNFKCExpandedUserDictionaryWord() {
         let userWord = self.element("㍻", "ヘイセイ")
         let draft = [self.element("㍻", "ヘイセイ", .isFromUserDictionary), self.element("の", "ノ"), self.element("機械", "キカイ")]
@@ -75,7 +75,7 @@ final class HazkeyZenzaiUserDictionarySurfaceConstraintTests: XCTestCase {
         XCTAssertFalse(normalizedTexts.contains { $0.hasPrefix("㍻") }, "得られた候補: \(normalizedTexts)")
     }
 
-    /// zenz: 半角空白を含むユーザ辞書の語は、モデルへは全角空白で渡る
+    /// zenzでは、半角空白を含むユーザ辞書の語は、モデルへは全角空白で渡る
     func testRedraftKeepsUserDictionaryWordWithZenzSpace() {
         let userWord = self.element("Hazkey Community", "ハズキーコミュニティ")
         let draft = [

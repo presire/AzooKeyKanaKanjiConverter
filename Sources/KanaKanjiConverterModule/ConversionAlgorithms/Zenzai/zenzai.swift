@@ -24,6 +24,7 @@ extension Kana2Kanji {
             self.cachedLatticeInputData = lattice == nil ? nil : inputData
         }
 
+        // [Hazkey Community Patch]
         private init(
             _ inputData: ComposingText,
             constraint: PrefixConstraint,
@@ -60,11 +61,12 @@ extension Kana2Kanji {
         private var cachedLattice: Lattice?
         private var cachedLatticeInputData: ComposingText?
         // [Hazkey Community Patch]
-        // このキャッシュの制約と確定候補を作った要求で保護した学習語
+        // このキャッシュの制約と確定候補を作成した要求で保護した学習語
         // 保護した語は評価せずに合格させ得るため、保護が異なる要求へ制約を引き継いではならない
         var wordProtection = ZenzaiWordProtection()
         // [Hazkey Community Patch]
         /// 候補が、探索を打ち切った時にモデルが認めていた先頭のみかどうか
+        ///
         /// 入力全体の評価を終えていないため、末尾へ入力を加えた場合に限り引き継ぐ
         private(set) var isGiveUpPrefix = false
 
@@ -119,6 +121,7 @@ extension Kana2Kanji {
                 prefixCandidates: self.prefixCandidates(remainingIn: newInputData),
                 cachedLattice: self.cachedLattice,
                 cachedLatticeInputData: self.cachedLatticeInputData,
+                // [Hazkey Community Patch]
                 wordProtection: self.wordProtection
             )
         }
@@ -146,6 +149,7 @@ extension Kana2Kanji {
                 prefixCandidates: earlierStages + [candidate],
                 cachedLattice: self.cachedLattice,
                 cachedLatticeInputData: self.cachedLatticeInputData,
+                // [Hazkey Community Patch]
                 wordProtection: self.wordProtection
             )
         }
@@ -182,18 +186,19 @@ extension Kana2Kanji {
                 cachedLattice: self.cachedLattice,
                 cachedLatticeInputData: self.cachedLatticeInputData,
                 // [Hazkey Community Patch]
-                // 学習語の保護は履歴と無関係なため、そのまま引き継ぐ。
+                // 学習語の保護は履歴と無関係なため、そのまま引き継ぐ
                 wordProtection: self.wordProtection
             )
             cache.isGiveUpPrefix = self.isGiveUpPrefix
             return cache
         }
 
-        /// 明示的に受け入れた先頭候補だけを残し他のキャッシュ内容を破棄したコピーを返す
+        /// 明示的に受け入れた先頭候補のみを残し、他のキャッシュ内容を破棄したコピーを返す
         ///
-        /// 補助辞書の切替などで辞書由来の変換結果が無効になる場合に使い制約と確定候補とラティスは捨てる
+        /// 補助辞書の切替等で辞書由来の変換結果が無効になる場合に使用し、制約と確定候補とラティスは捨てる
         ///
-        /// - Returns: 受け入れた先頭候補だけを持つZenzaiCache
+        /// - Returns: 受け入れた先頭候補のみを持つZenzaiCache
+        /// - Note: [Hazkey Community Patch]
         func keepingOnlyAcceptedPrefix() -> ZenzaiCache {
             ZenzaiCache(
                 self.inputData,
@@ -211,8 +216,9 @@ extension Kana2Kanji {
         // [Hazkey Community Patch]
         /// 今回の要求で保護する学習語に合わせたキャッシュを返す
         ///
-        /// 保護が前回と異なる場合は、明示的に受け入れた先頭候補だけを残す (`keepingOnlyAcceptedPrefix()`)
-        /// 前回だけ保護した語を含む制約を引き継ぐと、その語が評価されずに合格し得るため
+        /// 保護が前回と異なる場合は、明示的に受け入れた先頭候補のみを残す (keepingOnlyAcceptedPrefix())
+        ///
+        /// 前回のみ保護した語を含む制約を引き継ぐと、その語が評価されずに合格し得るため
         func adoptingWordProtection(_ protection: ZenzaiWordProtection) -> ZenzaiCache {
             guard self.wordProtection != protection else { return self }
             var cache = self.keepingOnlyAcceptedPrefix()
@@ -220,6 +226,7 @@ extension Kana2Kanji {
             return cache
         }
 
+        // [Hazkey Community Patch]
         func getNewConstraint(
             for newInputData: ComposingText,
             userDictionary: [DicdataElement],
@@ -235,9 +242,9 @@ extension Kana2Kanji {
         }
 
         // [Hazkey Community Patch]
-        /// ユーザ辞書の索引 (DicdataStoreState.dynamicUserDictionaryIndex) を使って制約を作る
+        /// DicdataStoreStateの持つユーザ辞書の索引を使用して制約を作成する
         ///
-        /// 打鍵ごとにユーザ辞書の全件を走査しないため、変換ではこちらを使う
+        /// 打鍵ごとにユーザ辞書の全件を走査しないため、変換ではこちらを使用する
         func getNewConstraint(
             for newInputData: ComposingText,
             userDictionaryIndex: DynamicUserDictionaryIndex,
@@ -284,6 +291,7 @@ extension Kana2Kanji {
                 fixedConstraint.fixedPrefix = fixedPrefix
                 return fixedConstraint
             }
+            // [Hazkey Community Patch]
             return PrefixConstraint(
                 fixed,
                 fixedPrefix: fixedPrefix,
@@ -301,7 +309,7 @@ extension Kana2Kanji {
             let newReading = Array(newInputData.convertTarget.toKatakana())
             // [Hazkey Community Patch]
             // 保護する学習語も、ユーザ辞書の語と同じく制約へ引き継がない
-            // ユーザ辞書の語は索引で、件数の少ない学習語は全件で調べ、前にある方を使う
+            // ユーザ辞書の語は索引で、件数の少ない学習語は全件で調べ、前にある方を使用する
             let learnedWordElements = protection.learnedWordElements
             func wordStart(completedAfter evaluatedCount: Int) -> Int? {
                 let starts = [
@@ -336,7 +344,7 @@ extension Kana2Kanji {
                         consumedCount += item.ruby.count
                     } else {
                         // [Hazkey Community Patch]
-                        // 先頭側が一致しなくなった要素を飛ばして後ろの要素だけを制約先頭へ連結しないよう打ち切る
+                        // 先頭側が一致しなくなった要素を飛ばして後ろの要素のみを制約先頭へ連結しないため、打ち切る
                         break
                     }
                 }
@@ -347,8 +355,8 @@ extension Kana2Kanji {
             } else if newInputData.convertTarget.hasPrefix(inputData.convertTarget) {
                 let evaluatedCount = inputData.convertTarget.count
                 // [Hazkey Community Patch]
-                // 制約を満たす候補が無い制約には、評価済みの読みの中で揃っていたユーザ辞書の語の表記も残り得る
-                // 引き継ぐと上の分岐と同じく語が固定され得るため、評価済みの読みで始まる語も調べる (completedAfter: 0)
+                // 制約を満たす候補が無い場合、制約には評価済みの読みの中で揃っていたユーザ辞書の語の表記も残り得る
+                // 引き継ぐと上の分岐と同じく語が固定され得るため、評価済みの文字数を0として、評価済みの読みで始まる語も調べる
                 if let cutoff = wordStart(completedAfter: 0),
                    cutoff < evaluatedCount {
                     // 制約の表記と読みの対応が分からないため、語の手前で切れない
@@ -371,11 +379,11 @@ extension Kana2Kanji {
         }
 
         // [Hazkey Community Patch]
-        // 前回の評価の後で読みが揃ったユーザ辞書の語の開始位置 (該当する語が無ければ nil)
+        // 前回の評価の後で読みが揃ったユーザ辞書の語の開始位置 (該当する語が無ければnil)
         // 前回の評価ではその語が候補に現れず、モデルに辞書の語として示されていない
         // そのまま前回の表記 (ひらがなのことが多い) を制約に残すと、制約がラティスからその語を締め出し、
         // 以後の評価でも語が候補に現れず、表記が固定される
-        // 語の開始位置より前だけを制約に残し、語の部分はモデルに評価し直させる
+        // 語の開始位置より前のみを制約に残し、語の部分はモデルに再評価させる
         static func userDictionaryWordStart(in reading: [Character], completedAfter evaluatedCount: Int, userDictionary: [DicdataElement]) -> Int? {
             var earliest: Int?
             for element in userDictionary {
@@ -383,7 +391,7 @@ extension Kana2Kanji {
                 guard !ruby.isEmpty, ruby.count <= reading.count else {
                     continue
                 }
-                // 語の終端が前回の評価済みの読みを越える開始位置だけを調べる
+                // 語の終端が前回の評価済みの読みを越える開始位置のみを調べる
                 let lowerBound = max(0, evaluatedCount - ruby.count + 1)
                 let upperBound = min(reading.count - ruby.count, (earliest ?? reading.count) - 1)
                 guard lowerBound <= upperBound else {
@@ -424,7 +432,8 @@ extension Kana2Kanji {
 
     // [Hazkey Community Patch]
     /// Zenzaiの評価・再試行・制約の引き継ぎで、ユーザ辞書の語と同じく扱う語
-    /// ユーザ辞書の語は常に、学習語は要求で指定された読みと表記のものだけを保護する
+    ///
+    /// ユーザ辞書の語は常に、学習語は要求で指定された読みと表記のもののみを保護する
     struct ZenzaiWordProtection: Sendable, Hashable {
         var learnedWords: Set<ConvertRequestOptions.ZenzaiMode.ProtectedLearnedWord> = []
 
@@ -454,6 +463,7 @@ extension Kana2Kanji {
             var rubyCount: Int
         }
 
+        // [Hazkey Community Patch]
         init(
             _ constraint: [UInt8],
             hasEOS: Bool = false,
@@ -514,7 +524,7 @@ extension Kana2Kanji {
             }
         }
         // [Hazkey Community Patch]
-        // jinen (Qwen3) はNFKC正規化空間で出力するため、辞書表記との制約比較をNFKC正規化して行う (fixRequired/wholeResultの空振り防止)
+        // jinen (Qwen3) はNFKC正規化空間で出力するため、辞書表記との制約比較をNFKC正規化して行う (評価で返る先頭部分の制約と全文の制約の空振り防止)
         let isJinen = zenz.isJinenModel
         let latticeInputData = Self.zenzaiLatticeInputData(for: inputData)
         let zenzInputCursorPosition = Self.zenzaiInputCursorPosition(for: inputData)
@@ -581,7 +591,7 @@ extension Kana2Kanji {
                 evaluatedSatisfyingCandidate: cached.satisfyingCandidate
             )
             // [Hazkey Community Patch]
-            // 次の要求で保護の違いを判定できるよう、今回の保護を記録する
+            // 次の要求で保護の違いを判定するため、今回の保護を記録する
             var protectedNextCache = nextCache
             protectedNextCache.wordProtection = wordProtection
             return (
@@ -611,7 +621,7 @@ extension Kana2Kanji {
                 lattice: latticeIsComplete ? lattice : nil
             )
             // [Hazkey Community Patch]
-            // 次の要求で保護の違いを判定できるよう、今回の保護を記録する
+            // 次の要求で保護の違いを判定するため、今回の保護を記録する
             cache.wordProtection = wordProtection
             return cache
         }
@@ -624,7 +634,7 @@ extension Kana2Kanji {
         // same reading under a different constraint using the same model context.
         var previousEvaluationPrompt: String?
         // [Hazkey Community Patch]
-        // モデルの制約を満たす候補を作れない場合に、最後に評価した候補のうちモデルが認めた先頭を次の入力へ引き継ぐ
+        // モデルの制約を満たす候補を作成できない場合に、最後に評価した候補のうちモデルが認めた先頭を次の入力へ引き継ぐ
         // 制約を全て捨てると、長文では次の入力から先頭の評価をやり直し続ける
         var lastEvaluatedCandidate: Candidate?
         func makeGiveUpCache() -> ZenzaiCache {
@@ -692,6 +702,7 @@ extension Kana2Kanji {
                 // 後続draftのpreprocessed latticeとしては利用できない。
                 latticeIsComplete = false
             } else if constraint.isEmpty {
+                // [Hazkey Community Patch]
                 draftResult = self.kana2lattice_all(
                     latticeInputData,
                     N_best: 2,
@@ -774,7 +785,7 @@ extension Kana2Kanji {
                 }
                 // [Hazkey Community Patch]
                 // 任意のCPU遅延期限 (HAZKEY_ZENZAI_DEADLINE_MS) が切れたら非ニューラル候補へフォールバックする
-                // 直前のinferenceLimit==0分岐と同じ早期復帰の形を取る
+                // 直前の推論回数の残りが0の場合の分岐と同じ早期復帰の形を取る
                 if ZenzInferencePerf.shared.deadlineExpired() {
                     debug("HAZKEY_ZENZAI_DEADLINE_MS exceeded! \(candidate.text) is used for excuse")
                     return (eosNode, lattice, makeCache(constraint: constraint, satisfyingCandidate: candidate))
@@ -785,6 +796,7 @@ extension Kana2Kanji {
                     // かな列が確定するまで評価を省略する。未評価のdraftは制約へ
                     // 昇格させず、現在の入力にも適用できた直前のLM承認候補だけを
                     // stable prefixとして引き継ぐ。
+                    // [Hazkey Community Patch]
                     let cache = makeCache(constraint: constraint, satisfyingCandidate: nil)
                     return (
                         eosNode,
@@ -934,7 +946,9 @@ extension Kana2Kanji {
     private enum NextAction {
         case `return`(constraint: PrefixConstraint, alternativeConstraints: [CandidateEvaluationResult.AlternativeConstraint], satisfied: Bool)
         case `continue`
-        /// モデルの制約を満たす候補を作れないため、探索を打ち切る
+        /// モデルの制約を満たす候補を作成できないため、探索を打ち切る
+        ///
+        /// - Note: [Hazkey Community Patch]
         case giveUp
         case `retry`(candidateIndex: Int)
     }
@@ -949,7 +963,7 @@ extension Kana2Kanji {
 
     /// 解決済み変換キャッシュのキーを組み立てる
     ///
-    /// ラティス入力 (カーソルまで) だけをキーにするとカーソルより前の読みが同じで右側の読みが違う入力が同じ結果を共有してしまうため評価に使った全文の読みも含める
+    /// ラティス入力 (カーソルまで) のみをキーにすると、カーソルより前の読みが同じで右側の読みが違う入力が同じ結果を共有するため、評価に使用した全文の読みも含める
     ///
     /// - Parameters:
     ///   - inputData: 変換対象の入力
@@ -980,8 +994,9 @@ extension Kana2Kanji {
     }
 
     // [Hazkey Community Patch]
-    /// 同じ制約が2回返ったとき、学習語の制約免除を外して再試行するか
-    /// 保護する語 (ユーザ辞書の語と、要求で指定された学習語) を含む候補は再試行せず、既存の諦めの経路を使う
+    /// 同じ制約が2回返った時、学習語の制約免除を外して再試行するか
+    ///
+    /// 保護する語 (ユーザ辞書の語と、要求で指定された学習語) を含む候補は再試行せず、既存の諦めの経路を使用する
     static func retriesWithoutMemory(_ candidate: Candidate, constraint: PrefixConstraint, protection: ZenzaiWordProtection) -> Bool {
         !constraint.ignoreMemoryAndUserDictionary
             && candidate.data.contains(where: { $0.metadata.contains(.isLearned) })
@@ -1043,8 +1058,9 @@ extension Kana2Kanji {
                 if Self.retriesWithoutMemory(candidates[candidateIndex], constraint: constraint, protection: wordProtection) {
                     // [Hazkey Community Patch]
                     // 明示的に登録されたユーザ辞書候補を保持する
-                    // 同じ制約の繰り返しはユーザ辞書エントリを含む場合既存の諦め経路を使い学習エントリだけがこのリトライを残す
-                    // ignoreMemoryAndUserDictionaryでない場合、学習候補がモデルにリジェクトされた可能性を検討する
+                    // 同じ制約が繰り返された場合、ユーザ辞書エントリを含む候補は既存の諦め経路を使用する
+                    // このリトライは学習エントリにのみ残す
+                    // 学習語の免除を外す指定が無い場合、学習候補がモデルにリジェクトされた可能性を検討する
                     debug("same constraint (fixRequired), but retry without memory and user dictionary:", newConstraint)
                     constraint.ignoreMemoryAndUserDictionary = true
                     for (i, candidate) in candidates.indexed() where i != candidateIndex {
@@ -1090,8 +1106,9 @@ extension Kana2Kanji {
                 if Self.retriesWithoutMemory(candidates[candidateIndex], constraint: constraint, protection: wordProtection) {
                     // [Hazkey Community Patch]
                     // 明示的に登録されたユーザ辞書候補を保持する
-                    // 同じ制約の繰り返しはユーザ辞書エントリを含む場合既存の諦め経路を使い学習エントリだけがこのリトライを残す
-                    // ignoreMemoryAndUserDictionaryでない場合、学習候補がモデルにリジェクトされた可能性を検討する
+                    // 同じ制約が繰り返された場合、ユーザ辞書エントリを含む候補は既存の諦め経路を使用する
+                    // このリトライは学習エントリにのみ残す
+                    // 学習語の免除を外す指定が無い場合、学習候補がモデルにリジェクトされた可能性を検討する
                     debug("same constraint (wholeResult), but retry without memory and user dictionary:", constraint)
                     constraint.ignoreMemoryAndUserDictionary = true
                     for (i, candidate) in candidates.indexed() where i != candidateIndex {
@@ -1126,6 +1143,7 @@ extension Kana2Kanji {
         }
     }
 
+    // [Hazkey Community Patch]
     static func normalizedZenzConstraint(
         _ constraintBytes: [UInt8],
         defaultHasEOS: Bool,
@@ -1168,7 +1186,7 @@ extension Kana2Kanji {
     // [Hazkey Community Patch]
     /// 候補が指定された先頭制約を満たすかを判定する
     ///
-    /// Zenz系は生UTF-8で比較し、Jinen系はfixedPrefix区間だけ生UTF-8、残りのモデル制約区間をNFKC正規化して比較する
+    /// Zenz系は生UTF-8で比較し、Jinen系は固定表記の区間のみ生UTF-8、残りのモデル制約区間をNFKC正規化して比較する
     ///
     /// ラティス構築側の制約照合と判定契約を一致させる
     ///
@@ -1179,7 +1197,7 @@ extension Kana2Kanji {
     /// - Returns: 候補が制約を満たす場合はtrue
     func candidate(_ candidate: Candidate, satisfies constraint: PrefixConstraint, isJinen: Bool = false) -> Bool {
         if !isJinen {
-            // zenz は従来どおり生バイト比較 (挙動不変)。
+            // zenzは従来どおり生バイト比較 (挙動不変)
             if constraint.hasEOS {
                 return candidate.text.utf8.elementsEqual(constraint.constraint)
             } else {
@@ -1187,7 +1205,7 @@ extension Kana2Kanji {
             }
         }
         // [Hazkey Community Patch]
-        // jinen (Qwen3) はNFKC正規化空間で出力するため、未固定部分だけNFKC正規化して比較し、fixedPrefixは生UTF-8を保持する
+        // jinen (Qwen3) はNFKC正規化空間で出力するため、未固定部分のみNFKC正規化して比較し、固定表記は生UTF-8を保持する
         if let fixedPrefix = constraint.fixedPrefix, fixedPrefix.byteCount > 0 {
             let fixedByteCount = min(fixedPrefix.byteCount, constraint.constraint.count)
             let fixedRawBytes = constraint.constraint.prefix(fixedByteCount)

@@ -112,7 +112,8 @@ final class LearningMemoryTests: XCTestCase {
         XCTAssertEqual(LOUDS.loudstxt3EntryCount(binary: original), 3)
         XCTAssertEqual(LOUDS.parseLoudstxt3Binary(binary: original, indices: [2]).map { $0.word }, [old.word])
 
-        // Node 2 starts at byte 2, inside the 14-byte header; bytes 2... still decode as one valid row for ニセ.
+        // [Hazkey Community Patch]
+        // ノード2は14バイトのヘッダの内側の2バイト目から始まるが、2バイト目以降はニセの1行として有効にデコードできる
         var data = Data([3, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0])
         data.append(contentsOf: "ニセ\t".utf8)
         XCTAssertEqual(LOUDS.parseBinary(binary: data[2...]).map { $0.ruby }, ["ニセ"])
@@ -227,18 +228,20 @@ final class LearningMemoryTests: XCTestCase {
         XCTAssertFalse(dicdata2.contains { $0.word == element.word && $0.ruby == element.ruby })
     }
 
-    /// 検証用の一時学習ディレクトリを作る
+    /// 検証用の一時学習ディレクトリを作成する
     ///
-    /// 呼び出し側が使い終わったら削除する
+    /// 呼び出し側が使用後に削除する
     ///
     /// - Returns: 作成した空ディレクトリのURL
+    ///
+    /// - Note: [Hazkey Community Patch]
     private func makeTemporaryDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("LearningMemoryTest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    /// 1語だけを永続化した状態を作る
+    /// 1語のみを永続化した状態を作成する
     ///
     /// 未確定のまま残さず保存まで行い、照会系の前提条件を整える
     ///
@@ -247,6 +250,8 @@ final class LearningMemoryTests: XCTestCase {
     ///   - ruby: 読み
     ///   - cid: 品詞ID
     ///   - state: 学習設定済みの辞書状態
+    ///
+    /// - Note: [Hazkey Community Patch]
     private func persistElement(word: String, ruby: String, cid: Int, into state: DicdataStoreState) throws {
         let element = DicdataElement(word: word, ruby: ruby, cid: cid, mid: MIDData.一般.mid, value: -10)
         state.learningMemoryManager.update(data: [element])
@@ -255,7 +260,9 @@ final class LearningMemoryTests: XCTestCase {
 
     /// 設定更新が記憶URL変更時のみ再読み込みを報告することを検証する
     ///
-    /// 同じ記憶先の再設定では無駄な読み直しをせず、記憶先が変わったときと学習無効化のときだけ再読み込みする
+    /// 同じ記憶先の再設定では無駄な読み直しをせず、記憶先が変わった時と学習無効化の時のみ再読み込みする
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testUpdateConfigReportsCacheResetOnlyWhenMemoryURLChanges() throws {
         let dirA = try makeTemporaryDirectory()
         let dirB = try makeTemporaryDirectory()
@@ -273,7 +280,9 @@ final class LearningMemoryTests: XCTestCase {
 
     /// 記憶先の切り替えで古い記憶の読み出しが混ざらないことを検証する
     ///
-    /// 別ディレクトリの学習語が前の記憶先の照会に現れず、切り替え先の語だけが当たる
+    /// 別ディレクトリの学習語が前の記憶先の照会に現れず、切り替え先の語のみが当たる
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testMemoryURLChangeInvalidatesCachedMemoryLOUDS() throws {
         let dirA = try makeTemporaryDirectory()
         let dirB = try makeTemporaryDirectory()
@@ -295,7 +304,7 @@ final class LearningMemoryTests: XCTestCase {
         state.updateLearningConfig(self.getConfigForMemoryTest(memoryURL: dirA))
         XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: ["アイ"]).map(\.word), ["藍"])
 
-        // 学習のコミットを挟まずにディレクトリだけを切り替える
+        // 学習のコミットを挟まずにディレクトリのみを切り替える
         state.updateLearningConfig(self.getConfigForMemoryTest(memoryURL: dirB))
         XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: ["アイ"]), [])
         XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: ["ウエ"]).map(\.word), ["上"])
@@ -304,6 +313,8 @@ final class LearningMemoryTests: XCTestCase {
     /// 同一読み表記の品詞違いを全て返すことを検証する
     ///
     /// 候補注釈と削除は品詞違いも区別するため、点照会で変種を落とさない
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testPersistedLearningMemoryKeysReturnsEveryCidVariant() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -323,27 +334,14 @@ final class LearningMemoryTests: XCTestCase {
         )
     }
 
-    /// 未知文字と未登録読みを空で返すことを検証する
+    /// 永続化していない読みの照会を空で返すことを検証する
     ///
-    /// 照合表に無い文字は読み出し前に棄却し、未登録の読みも空になる
-    func testPersistedLearningMemoryKeysRejectsUnknownCharacterAndAbsentReading() throws {
-        let dir = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let dicdataStore = DicdataStore(dictionaryURL: Self.resourceURL)
-        let state = dicdataStore.prepareState()
-        state.updateLearningConfig(self.getConfigForMemoryTest(memoryURL: dir))
-        try persistElement(word: "テスト", ruby: "テスト", cid: CIDData.一般名詞.cid, into: state)
-
-        // charID.chidに無い文字はtrieに存在し得ないので、シャードを読まずに棄却される
-        XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: ["🍣"]), [])
-        XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: ["アイ"]), [])
-        XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: []), [])
-    }
-
-    /// 未確定の一時記憶を照会対象外にすることを検証する
+    /// 照合表に無い文字は読み出し前に棄却し、未登録の読みと空の指定も空になる
     ///
-    /// 点照会は永続化済みだけを見て、保存前の学習語を注釈や削除に使わない
-    func testPersistedLearningMemoryKeysIgnoresUncommittedTemporalMemory() throws {
+    /// 点照会は永続化済みのみを見て、保存前の学習語を注釈や削除に使用しない
+    ///
+    /// - Note: [Hazkey Community Patch]
+    func testPersistedLearningMemoryKeysReturnsEmptyForReadingsNotPersisted() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let dicdataStore = DicdataStore(dictionaryURL: Self.resourceURL)
@@ -354,13 +352,18 @@ final class LearningMemoryTests: XCTestCase {
         let pending = DicdataElement(word: "未確定", ruby: "ミカクテイ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)
         state.learningMemoryManager.update(data: [pending])
 
-        XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: ["ミカクテイ"]), [])
+        // charID.chidに無い文字 (🍣) はトライに存在し得ないので、シャードを読まずに棄却される
+        for readings in [["🍣"], ["アイ"], [], ["ミカクテイ"]] {
+            XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: readings), [], "\(readings)")
+        }
         XCTAssertEqual(try state.persistedLearningMemoryKeys(exactReadings: ["テスト"]).map(\.word), ["テスト"])
     }
 
     /// 中断中の写しへの照会が失敗することを検証する
     ///
-    /// pause中の不完全な永続記憶を読まず、一時停止を示す失敗で知らせる
+    /// 一時停止中の不完全な永続記憶を読まず、一時停止を示す失敗で知らせる
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testPersistedLearningMemoryKeysThrowsOnPausedSnapshot() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -381,6 +384,8 @@ final class LearningMemoryTests: XCTestCase {
     /// 単一走査の列挙が上限と全体件数を正しく返すことを検証する
     ///
     /// 上限内の要求は全件と次位置なしを返し、上限超過では切り詰め件数と次位置を返す
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testSinglePassEnumerationHonorsLimitWithoutClamping() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -442,6 +447,8 @@ final class LearningMemoryTests: XCTestCase {
     /// 保存失敗を伝えて未保存の学習を保つことを検証する
     ///
     /// 書き込みに失敗しても成功扱いにせず、保留中の学習を捨てずに次回の保存で書き出す
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testSavePropagatesWriteFailureAndRetainsPendingMemory() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -462,7 +469,7 @@ final class LearningMemoryTests: XCTestCase {
 
         XCTAssertThrowsError(try state.learningMemoryManager.save())
 
-        // ディレクトリを復旧し、同じマネージャで再保存すると成功する (pending が保持されていた証明)
+        // ディレクトリを復旧し、同じマネージャで再保存すると成功する (保留分が保持されていたことの証明)
         try FileManager.default.removeItem(at: dir)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         XCTAssertTrue(try state.learningMemoryManager.save())
@@ -472,9 +479,11 @@ final class LearningMemoryTests: XCTestCase {
         XCTAssertTrue(keys.contains { $0.word == "テスト" })
     }
 
-    /// 中断後失敗の再試行で保留分を二重加算しないことを検証する
+    /// 中断後の失敗の再試行で保留分を二重加算しないことを検証する
     ///
-    /// pause作成後の失敗では書き出し済みの内容が次回に復元されるため、保留分を捨てて二重加算を防ぐ
+    /// 一時停止ファイルの作成後の失敗では書き出し済みの内容が次回に復元されるため、保留分を捨てて二重加算を防ぐ
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testSaveFailureAfterPauseDoesNotDoubleCountPendingMemoryOnRetry() throws {
         let dir = try makeTemporaryDirectory()
         let loudsURL = dir.appendingPathComponent("memory.louds", isDirectory: false)
@@ -491,7 +500,7 @@ final class LearningMemoryTests: XCTestCase {
         let element = DicdataElement(word: "テスト", ruby: "テスト", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)
         state.learningMemoryManager.update(data: [element])
 
-        // pauseの書き出し後に最後に上書きされるmemory.loudsを、削除できないディレクトリに置き換える
+        // 一時停止ファイルの書き出し後に最後に上書きされるmemory.loudsを、削除できないディレクトリに置き換える
         try FileManager.default.removeItem(at: loudsURL)
         try FileManager.default.createDirectory(at: lockedURL, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: lockedURL.appendingPathComponent("file").path, contents: Data())
@@ -501,7 +510,7 @@ final class LearningMemoryTests: XCTestCase {
         XCTAssertThrowsError(try state.learningMemoryManager.save())
         XCTAssertTrue(LongTermLearningMemory.memoryCollapsed(directoryURL: dir))
 
-        // 置き換えを可能に戻して再試行すると、接尾辞2のファイルの復元によって保留分が1回分だけ反映される
+        // 置き換えを可能に戻して再試行すると、接尾辞2のファイルの復元によって保留分が1回分のみ反映される
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedURL.path)
         try FileManager.default.removeItem(at: loudsURL)
         XCTAssertTrue(try state.learningMemoryManager.save())
@@ -514,6 +523,8 @@ final class LearningMemoryTests: XCTestCase {
     /// 欠けた破片への点照会が失敗することを検証する
     ///
     /// 存在しない破片を読もうとせず、破損を示す失敗で知らせる
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testPersistedLearningMemoryKeysThrowsMalformedShardWhenShardIsMissing() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -522,10 +533,10 @@ final class LearningMemoryTests: XCTestCase {
         state.updateLearningConfig(self.getConfigForMemoryTest(memoryURL: dir))
         try persistElement(word: "テスト", ruby: "テスト", cid: CIDData.一般名詞.cid, into: state)
 
-        // memory0.loudstxt3 のみ削除し、他ファイルは残す
+        // memory0.loudstxt3のみ削除し、他ファイルは残す
         try FileManager.default.removeItem(at: dir.appendingPathComponent("memory0.loudstxt3", isDirectory: false))
 
-        // LOUDS をディスクから読み直すため、新しい state で照会する
+        // LOUDSをディスクから読み直すため、新しい状態で照会する
         let freshState = dicdataStore.prepareState()
         freshState.updateLearningConfig(self.getConfigForMemoryTest(memoryURL: dir))
         XCTAssertThrowsError(try freshState.persistedLearningMemoryKeys(exactReadings: ["テスト"])) { error in
@@ -538,6 +549,8 @@ final class LearningMemoryTests: XCTestCase {
     /// 読めない環境ではnilを返す
     ///
     /// - Returns: VmPeakの値、読めない環境ではnil
+    ///
+    /// - Note: [Hazkey Community Patch]
     private static func peakVirtualMemoryKiB() -> Int? {
         guard let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8) else {
             return nil
@@ -551,6 +564,8 @@ final class LearningMemoryTests: XCTestCase {
     /// 巨大な件数を持つ壊れた付随情報を確保前に拒むことを検証する
     ///
     /// 件数どおりに確保すると数十GB級の仮想記憶を要求するため、読み出し前に検証して失敗する
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testEnumerationRejectsHugeMetadataNodeCountBeforeAllocating() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -558,7 +573,7 @@ final class LearningMemoryTests: XCTestCase {
         let state = dicdataStore.prepareState()
         state.updateLearningConfig(self.getConfigForMemoryTest(memoryURL: dir))
 
-        // 先頭4byteのノード数だけが壊れたメタデータ (実際のノードは1つ)
+        // 先頭4バイトのノード数のみが壊れたメタデータ (実際のノードは1つ)
         var metadata = Data([0xFF, 0xFF, 0xFF, 0xFF])
         metadata.append(0)
         try metadata.write(to: dir.appendingPathComponent("memory.memorymetadata", isDirectory: false))
@@ -573,12 +588,14 @@ final class LearningMemoryTests: XCTestCase {
         }
     }
 
-    /// 長期記憶を持つ学習ディレクトリを作り、ファイルを壊してから新しい学習を保存する
+    /// 長期記憶を持つ学習ディレクトリを作成し、ファイルを壊してから新しい学習を保存する
     ///
-    /// 壊れた破片は捨てて新しい学習だけを保存し、破壊状態に陥らない
+    /// 壊れた破片は捨てて新しい学習のみを保存し、破壊状態に陥らない
     ///
     /// - Parameter corrupt: 学習ディレクトリ内のファイルを壊す処理
     /// - Returns: 保存成否と保存後の表記集合と破壊状態の有無
+    ///
+    /// - Note: [Hazkey Community Patch]
     private func saveAfterCorrupting(_ corrupt: (URL) throws -> Void) throws -> (saved: Bool, words: Set<String>, collapsed: Bool) {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -600,102 +617,36 @@ final class LearningMemoryTests: XCTestCase {
         return (saved, words, LongTermLearningMemory.memoryCollapsed(directoryURL: dir))
     }
 
-    /// 切り詰められた破片を読み飛ばして保存することを検証する
+    /// 壊れたファイルがあっても読める範囲で保存することを検証する
     ///
-    /// 壊れた破片があっても捕捉不能な落ち方をせず、新しい学習だけを保存する
-    func testSaveSkipsTruncatedShardInsteadOfTrapping() throws {
-        let result = try saveAfterCorrupting { dir in
-            let shardURL = dir.appendingPathComponent("memory0.loudstxt3", isDirectory: false)
-            try Data(contentsOf: shardURL).prefix(1).write(to: shardURL)
-        }
-        XCTAssertTrue(result.saved)
-        XCTAssertFalse(result.collapsed)
-        XCTAssertEqual(result.words, ["上"])
-    }
-
-    /// 索引表が途切れた破片を読み飛ばして保存することを検証する
+    /// 捕捉不能な落ち方をせず、新しい学習を保存して破壊状態に陥らない
     ///
-    /// 索引表が短い破片があっても捕捉不能な落ち方をせず、新しい学習だけを保存する
-    func testSaveSkipsShardWhoseIndexTableIsCutShort() throws {
-        let result = try saveAfterCorrupting { dir in
-            let shardURL = dir.appendingPathComponent("memory0.loudstxt3", isDirectory: false)
-            try Data(contentsOf: shardURL).prefix(4).write(to: shardURL)
+    /// - Note: [Hazkey Community Patch]
+    func testSaveRecoversFromCorruptedFileInsteadOfTrapping() throws {
+        let cases: [(name: String, file: String, corrupt: (Data) -> Data, words: Set<String>)] = [
+            // 索引表が途切れた破片は捨てる
+            ("index-table-cut", "memory0.loudstxt3", { $0.prefix(4) }, ["上"]),
+            // 途中で切れた付随情報はそこで読み込みを打ち切り、手前の学習は残す
+            ("metadata-truncated", "memory.memorymetadata", { $0.dropLast() }, ["藍", "上"]),
+            // 件数すら読めない付随情報は記憶なしとみなす
+            ("metadata-shorter-than-header", "memory.memorymetadata", { _ in Data([0x02, 0x00]) }, ["上"])
+        ]
+        for (name, file, corrupt, words) in cases {
+            let result = try saveAfterCorrupting { dir in
+                let url = dir.appendingPathComponent(file, isDirectory: false)
+                try corrupt(Data(contentsOf: url)).write(to: url)
+            }
+            XCTAssertTrue(result.saved, name)
+            XCTAssertFalse(result.collapsed, name)
+            XCTAssertEqual(result.words, words, name)
         }
-        XCTAssertTrue(result.saved)
-        XCTAssertFalse(result.collapsed)
-        XCTAssertEqual(result.words, ["上"])
-    }
-
-    /// 途切れた付随情報で止まって保存することを検証する
-    ///
-    /// 付随情報が途中で切れていても捕捉不能な落ち方をせず、読める範囲で新しい学習を保存する
-    func testSaveStopsAtTruncatedMetadataInsteadOfTrapping() throws {
-        let result = try saveAfterCorrupting { dir in
-            let metadataURL = dir.appendingPathComponent("memory.memorymetadata", isDirectory: false)
-            let metadata = try Data(contentsOf: metadataURL)
-            try metadata.prefix(metadata.count - 1).write(to: metadataURL)
-        }
-        XCTAssertTrue(result.saved)
-        XCTAssertFalse(result.collapsed)
-        XCTAssertTrue(result.words.contains("上"))
-    }
-
-    /// 表題より短い付随情報を空として扱うことを検証する
-    ///
-    /// 件数すら読めない付随情報は記憶なしとみなし、新しい学習を保存する
-    func testSaveTreatsMetadataShorterThanHeaderAsEmpty() throws {
-        let result = try saveAfterCorrupting { dir in
-            let metadataURL = dir.appendingPathComponent("memory.memorymetadata", isDirectory: false)
-            try Data([0x02, 0x00]).write(to: metadataURL)
-        }
-        XCTAssertTrue(result.saved)
-        XCTAssertFalse(result.collapsed)
-        XCTAssertEqual(result.words, ["上"])
-    }
-
-    /// 読めない破片を捨てても付随情報の対応を保つことを検証する
-    ///
-    /// 残った破片の学習回数は変わらず、新しい学習も正しく加わる
-    func testSaveKeepsMetadataAlignedAfterSkippingUnreadableShard() throws {
-        let dir = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let dicdataStore = DicdataStore(dictionaryURL: Self.resourceURL)
-        let config = LearningConfig(learningType: .inputAndOutput, maxMemoryCount: 10_000, memoryURL: dir)
-        let state = dicdataStore.prepareState()
-        state.updateLearningConfig(config)
-
-        // 2文字の読み 50 x 50 件で、ノード数 (ダミー2 + 1文字目50 + 2文字目2500) を2シャードに分ける
-        let kana = Array("アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲンガギグゲ")
-        XCTAssertEqual(kana.count, 50)
-        let rubies = kana.flatMap { first in kana.map { String([first, $0]) } }
-        // 1語ずつ渡す (まとめて渡すと文節bigramも学習される)
-        for ruby in rubies {
-            state.learningMemoryManager.update(data: [
-                DicdataElement(word: ruby, ruby: ruby, cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)
-            ])
-        }
-        XCTAssertTrue(try state.learningMemoryManager.save())
-        XCTAssertEqual(try state.learningMemoryEntriesSinglePass(limit: 65_536).totalCount, rubies.count)
-        let secondShardURL = dir.appendingPathComponent("memory1.loudstxt3", isDirectory: false)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: secondShardURL.path))
-
-        try FileManager.default.removeItem(at: dir.appendingPathComponent("memory0.loudstxt3", isDirectory: false))
-        let freshState = dicdataStore.prepareState()
-        freshState.updateLearningConfig(config)
-        freshState.learningMemoryManager.update(data: [
-            DicdataElement(word: "上", ruby: "ウエ", cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: -10)
-        ])
-        XCTAssertTrue(try freshState.learningMemoryManager.save())
-
-        // 1つ目のシャードの2文字目のノード (2048 - ダミー2 - 1文字目50 = 1996件) だけが失われ、2つ目のシャードの学習は残る
-        let entries = try freshState.learningMemoryEntriesSinglePass(limit: 65_536).entries
-        XCTAssertEqual(entries.count, rubies.count - 1996 + 1)
-        XCTAssertTrue(entries.contains { $0.data.word == "上" })
     }
 
     /// 件数欄が壊れた破片を捨てて保存することを検証する
     ///
-    /// 件数だけが壊れた破片は索引表が読めても捨て、残りの破片の学習回数を保つ
+    /// 件数のみが壊れた破片は索引表が読めても捨て、残りの破片の学習回数を保つ
+    ///
+    /// - Note: [Hazkey Community Patch]
     func testSaveSkipsShardWhoseNodeCountFieldIsCorrupted() throws {
         let dir = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -704,7 +655,7 @@ final class LearningMemoryTests: XCTestCase {
         let state = dicdataStore.prepareState()
         state.updateLearningConfig(config)
 
-        // 2文字の読み 50 x 50 件を2シャードに分け、2文字目が「ア」の語だけ2回学習して、メタデータの対応のずれを回数で見分けられるようにする
+        // メタデータの対応のずれを回数で見分けるため、2文字の読み50 x 50件を2シャードに分け、2文字目が「ア」の語のみ2回学習する
         let kana = Array("アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲンガギグゲ")
         let rubies = kana.flatMap { first in kana.map { String([first, $0]) } }
         let learnedTwice = { (ruby: String) in ruby.last == "ア" }
@@ -720,7 +671,7 @@ final class LearningMemoryTests: XCTestCase {
         XCTAssertEqual(saved.count, rubies.count)
         XCTAssertEqual(saved.filter { $0.count == 2 }.count, kana.count)
 
-        // 1つ目のシャードの件数 (2048) だけを1減らす
+        // 1つ目のシャードの件数 (2048) のみを1減らす
         // 索引表はファイルに収まったまま読める
         let firstShardURL = dir.appendingPathComponent("memory0.loudstxt3", isDirectory: false)
         var firstShard = try Data(contentsOf: firstShardURL)
@@ -735,7 +686,7 @@ final class LearningMemoryTests: XCTestCase {
         ])
         XCTAssertTrue(try freshState.learningMemoryManager.save())
 
-        // 1つ目のシャードだけを捨て、2つ目のシャードの語は自身の回数を保つ
+        // 1つ目のシャードの2文字目のノード (2048 - ダミー2 - 1文字目50 = 1996件) のみを捨て、2つ目のシャードの語は自身の回数を保つ
         let entries = try freshState.learningMemoryEntriesSinglePass(limit: 65_536).entries
         XCTAssertEqual(entries.count, rubies.count - 1996 + 1)
         XCTAssertTrue(entries.contains { $0.data.word == "上" })

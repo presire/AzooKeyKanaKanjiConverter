@@ -201,19 +201,21 @@ extension LOUDS {
         }
     }
 
-    /// 学習メモリのシャードから指定したローカル番号の行だけを厳密に読み出す
+    /// 学習メモリのシャードから指定したローカル番号の行のみを厳密に読み出す
     ///
     /// 全体を読むparseLoudstxt3Binaryとは異なり全ての位置を使用前に検証する
     ///
     /// 壊れたシャードでは落ちずにmalformedShardを投げる
     ///
-    /// 永続化済み学習エントリの同定に要る読みと表記と品詞IDだけを復号する
+    /// 永続化済み学習エントリの同定に要る読みと表記と品詞IDのみを復号する
     ///
     /// - Parameters:
     ///   - binary: シャード全体のバイナリ
     ///   - localIndices: シャード内での行番号の一覧
     /// - Returns: 読みと表記と左右の品詞IDの組の一覧
     /// - Throws: 壊れたシャードの場合はLearningMemoryEnumerationErrorのmalformedShard
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func parsePersistedMemoryRows(
         binary: borrowing Data,
         localIndices: [Int]
@@ -261,7 +263,7 @@ extension LOUDS {
             throw LearningMemoryEnumerationError.malformedShard
         }
         let rowCount = Int(readUInt16LE(binary, range.lowerBound))
-        // 1行は左右の品詞IDと意味IDと評価値で10バイト使う
+        // 1行は左右の品詞IDと意味IDと評価値で10バイト使用する
         let numericBytes = rowCount * 10
         let textStart = range.lowerBound + MemoryLayout<UInt16>.size + numericBytes
         guard textStart <= range.upperBound else {

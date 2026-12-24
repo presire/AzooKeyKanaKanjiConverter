@@ -6,7 +6,7 @@ import XCTest
 
 // [Hazkey Community Patch]
 // 固定の表記に残りの読みの語とかな表記を続けた候補の回帰テストをまとめる
-// 実モデルは使用せず、重みの無い.onで辞書の変換へ切り替える
+// 実モデルは使用せず、実在しない重みを指すZenzai有効モードで辞書の変換へ切り替える
 final class HazkeyPinnedPrefixPartialCandidateTests: XCTestCase {
     private static let pinned = Candidate(
         text: "会議で",

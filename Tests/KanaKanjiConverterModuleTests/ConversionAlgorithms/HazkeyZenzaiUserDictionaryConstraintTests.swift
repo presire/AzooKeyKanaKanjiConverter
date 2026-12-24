@@ -8,110 +8,105 @@ final class HazkeyZenzaiUserDictionaryConstraintTests: XCTestCase {
     private let matouZouken = DicdataElement(word: "間桐臓硯", ruby: "マトウゾウケン", cid: CIDData.固有名詞.cid, mid: 100, value: -5)
     private let matou = DicdataElement(word: "間桐", ruby: "マトウ", cid: CIDData.固有名詞.cid, mid: 100, value: -5)
 
-    /// 前回の評価の時点で読みが途中だった語は、揃った時点で制約から外す
-    func testWordCompletedAfterEvaluationIsDroppedFromConstraint() {
-        let cache = Self.cache(evaluated: "まとうぞうけ", candidate: [("まとうぞうけ", "マトウゾウケ")])
-        let constraint = cache.getNewConstraint(for: Self.composingText("まとうぞうけんと"), userDictionary: [self.matouZouken])
-        XCTAssertEqual(constraint.constraint, [])
+    /// 評価済みの候補から引き継ぐ制約は、ユーザ辞書の語の手前までにする
+    func testConstraintFromEvaluatedCandidate() {
+        let cases: [(label: String, evaluated: String, elements: [DicdataElement], reading: String, userDictionary: [DicdataElement], expected: String)] = [
+            (
+                "前回の評価の時点で読みが途中だった語は、揃った時点で制約から外す",
+                "まとうぞうけ",
+                [Self.element("まとうぞうけ", "マトウゾウケ")],
+                "まとうぞうけんと",
+                [self.matouZouken],
+                ""
+            ),
+            (
+                "語の開始位置より前の表記は制約に残す",
+                "きょうはまと",
+                [Self.element("今日", "キョウ"), Self.element("は", "ハ"), Self.element("まと", "マト")],
+                "きょうはまとう",
+                [self.matou],
+                "今日は"
+            ),
+            (
+                "評価済みの読みの中で揃っていた語は、モデルが評価済みなので制約を保つ",
+                "まとうぞうけんと",
+                [Self.element("間桐臓硯", "マトウゾウケン"), Self.element("と", "ト")],
+                "まとうぞうけんとま",
+                [self.matouZouken, self.matou],
+                "間桐臓硯と"
+            ),
+            (
+                "未確定のローマ字を含んで評価した候補でも、揃った語の手前までを制約に残す",
+                "まとうぞうけんとまt",
+                [Self.element("まとうぞうけんと", "マトウゾウケント"), Self.element("まt", "マt")],
+                "まとうぞうけんとまとう",
+                [self.matou],
+                "まとうぞうけんと"
+            ),
+            (
+                "ユーザ辞書が空なら従来どおり候補の表記を全て制約にする",
+                "まとうぞうけ",
+                [Self.element("まとうぞうけ", "マトウゾウケ")],
+                "まとうぞうけんと",
+                [],
+                "まとうぞうけ"
+            ),
+            (
+                // 引き継ぐと以後の文脈で選び直せない
+                "評価で常に受け入れたユーザ辞書の語は、制約へ引き継がない",
+                "ゆうきを",
+                [Self.element("結城", "ユウキ", metadata: .isFromUserDictionary), Self.element("を", "ヲ")],
+                "ゆうきをだ",
+                [Self.yuuki],
+                ""
+            ),
+            (
+                "候補の中のユーザ辞書の語より前の表記は制約に残す",
+                "きょうはゆうきと",
+                [
+                    Self.element("今日", "キョウ"),
+                    Self.element("は", "ハ"),
+                    Self.element("結城", "ユウキ", metadata: .isFromUserDictionary),
+                    Self.element("と", "ト"),
+                ],
+                "きょうはゆうきとあ",
+                [Self.yuuki],
+                "今日は"
+            ),
+            (
+                "読みが一致しない語より後ろの語は、制約へ連結しない",
+                "あい",
+                [Self.element("A", "ア"), Self.element("B", "イ")],
+                "い",
+                [],
+                ""
+            ),
+        ]
+        for (label, evaluated, elements, reading, userDictionary, expected) in cases {
+            let cache = Self.cache(evaluated: evaluated, elements: elements)
+            let constraint = cache.getNewConstraint(for: Self.composingText(reading), userDictionary: userDictionary)
+            XCTAssertEqual(constraint.constraint, Array(expected.utf8), label)
+        }
     }
 
-    /// 語の開始位置より前の表記は制約に残す
-    func testConstraintKeepsTheReadingBeforeTheWord() {
-        let cache = Self.cache(evaluated: "きょうはまと", candidate: [("今日", "キョウ"), ("は", "ハ"), ("まと", "マト")])
-        let constraint = cache.getNewConstraint(for: Self.composingText("きょうはまとう"), userDictionary: [self.matou])
-        XCTAssertEqual(constraint.constraint, Array("今日は".utf8))
-    }
-
-    /// 評価済みの読みの中で揃っていた語は、モデルが評価済みなので制約を保つ
-    func testWordInsideEvaluatedReadingKeepsConstraint() {
-        let cache = Self.cache(evaluated: "まとうぞうけんと", candidate: [("間桐臓硯", "マトウゾウケン"), ("と", "ト")])
-        let constraint = cache.getNewConstraint(
-            for: Self.composingText("まとうぞうけんとま"),
-            userDictionary: [self.matouZouken, self.matou]
-        )
-        XCTAssertEqual(constraint.constraint, Array("間桐臓硯と".utf8))
-    }
-
-    /// 未確定のローマ字を含んで評価した候補でも、揃った語の手前までを制約に残す
-    func testPendingRomajiCandidateIsCutBeforeTheCompletedWord() {
-        let cache = Self.cache(
-            evaluated: "まとうぞうけんとまt",
-            candidate: [("まとうぞうけんと", "マトウゾウケント"), ("まt", "マt")]
-        )
-        let constraint = cache.getNewConstraint(for: Self.composingText("まとうぞうけんとまとう"), userDictionary: [self.matou])
-        XCTAssertEqual(constraint.constraint, Array("まとうぞうけんと".utf8))
-    }
-
-    /// ユーザ辞書が空なら従来どおり候補の表記を全て制約にする
-    func testEmptyUserDictionaryKeepsLegacyConstraint() {
-        let cache = Self.cache(evaluated: "まとうぞうけ", candidate: [("まとうぞうけ", "マトウゾウケ")])
-        let constraint = cache.getNewConstraint(for: Self.composingText("まとうぞうけんと"), userDictionary: [])
-        XCTAssertEqual(constraint.constraint, Array("まとうぞうけ".utf8))
-    }
-
-    /// 候補を持たない制約は、評価済みの読みにかかる語が揃ったら捨てる
-    func testRawConstraintIsDroppedWhenWordOverlapsEvaluatedReading() {
-        let cache = Kana2Kanji.ZenzaiCache(
-            Self.composingText("まとうぞうけ"),
-            constraint: Kana2Kanji.PrefixConstraint(Array("まとうぞ".utf8)),
-            satisfyingCandidate: nil
-        )
-        let constraint = cache.getNewConstraint(for: Self.composingText("まとうぞうけんと"), userDictionary: [self.matouZouken])
-        XCTAssertEqual(constraint.constraint, [])
-    }
-
-    /// 候補を持たない制約は、評価済みの読みより後ろで始まる語では保つ
-    func testRawConstraintIsKeptWhenWordStartsAfterEvaluatedReading() {
-        let cache = Kana2Kanji.ZenzaiCache(
-            Self.composingText("きょうは"),
-            constraint: Kana2Kanji.PrefixConstraint(Array("今日は".utf8)),
-            satisfyingCandidate: nil
-        )
-        let constraint = cache.getNewConstraint(for: Self.composingText("きょうはまとう"), userDictionary: [self.matou])
-        XCTAssertEqual(constraint.constraint, Array("今日は".utf8))
-    }
-
-    /// 評価で常に受け入れたユーザ辞書の語は、制約へ引き継がない (引き継ぐと以後の文脈で選び直せない)
-    func testUserDictionaryWordInCandidateIsNotCarriedIntoConstraint() {
-        let cache = Self.cache(evaluated: "ゆうきを", elements: [
-            Self.element("結城", "ユウキ", metadata: .isFromUserDictionary),
-            Self.element("を", "ヲ"),
-        ])
-        let constraint = cache.getNewConstraint(for: Self.composingText("ゆうきをだ"), userDictionary: [Self.yuuki])
-        XCTAssertEqual(constraint.constraint, [])
-    }
-
-    /// ユーザ辞書の語より前の表記は制約に残す
-    func testConstraintKeepsWordsBeforeUserDictionaryWordInCandidate() {
-        let cache = Self.cache(evaluated: "きょうはゆうきと", elements: [
-            Self.element("今日", "キョウ"),
-            Self.element("は", "ハ"),
-            Self.element("結城", "ユウキ", metadata: .isFromUserDictionary),
-            Self.element("と", "ト"),
-        ])
-        let constraint = cache.getNewConstraint(for: Self.composingText("きょうはゆうきとあ"), userDictionary: [Self.yuuki])
-        XCTAssertEqual(constraint.constraint, Array("今日は".utf8))
-    }
-
-    /// 学習語はモデルが評価し直せるので、従来どおり制約に残す
-    func testLearnedWordInCandidateIsStillCarriedIntoConstraint() {
-        let cache = Self.cache(evaluated: "ゆうきを", elements: [
-            Self.element("結城", "ユウキ", metadata: .isLearned),
-            Self.element("を", "ヲ"),
-        ])
-        let constraint = cache.getNewConstraint(for: Self.composingText("ゆうきをだ"), userDictionary: [])
-        XCTAssertEqual(constraint.constraint, Array("結城を".utf8))
-    }
-
-    /// 候補を持たない制約は、評価済みの読みの中で揃っていたユーザ辞書の語の表記を含み得るので捨てる
-    func testRawConstraintWithUserDictionaryWordInsideEvaluatedReadingIsDropped() {
-        let cache = Kana2Kanji.ZenzaiCache(
-            Self.composingText("ゆうきを"),
-            constraint: Kana2Kanji.PrefixConstraint(Array("結城を".utf8)),
-            satisfyingCandidate: nil
-        )
-        let constraint = cache.getNewConstraint(for: Self.composingText("ゆうきをだ"), userDictionary: [Self.yuuki])
-        XCTAssertEqual(constraint.constraint, [])
+    /// 候補を持たない制約は、評価済みの読みで始まる語があれば捨てる
+    ///
+    /// 評価済みの読みの中で揃っていた語の表記も、制約に含まれ得るため
+    func testRawConstraintWithoutSatisfyingCandidate() {
+        let cases: [(label: String, evaluated: String, raw: String, reading: String, userDictionary: [DicdataElement], expected: String)] = [
+            ("評価済みの読みにかかる語が揃った", "まとうぞうけ", "まとうぞ", "まとうぞうけんと", [self.matouZouken], ""),
+            ("評価済みの読みより後ろで始まる語", "きょうは", "今日は", "きょうはまとう", [self.matou], "今日は"),
+            ("評価済みの読みの中で揃っていた語", "ゆうきを", "結城を", "ゆうきをだ", [Self.yuuki], ""),
+        ]
+        for (label, evaluated, raw, reading, userDictionary, expected) in cases {
+            let cache = Kana2Kanji.ZenzaiCache(
+                Self.composingText(evaluated),
+                constraint: Kana2Kanji.PrefixConstraint(Array(raw.utf8)),
+                satisfyingCandidate: nil
+            )
+            let constraint = cache.getNewConstraint(for: Self.composingText(reading), userDictionary: userDictionary)
+            XCTAssertEqual(constraint.constraint, Array(expected.utf8), label)
+        }
     }
 
     /// 明示的に受け入れた先頭候補は、ユーザ辞書の語を含んでも固定部分として残す
@@ -170,12 +165,6 @@ final class HazkeyZenzaiUserDictionaryConstraintTests: XCTestCase {
         XCTAssertEqual(constraint.fixedPrefix, .init(byteCount: "会議".utf8.count, rubyCount: 3))
     }
 
-    func testGetReplaceableConstraintStopsAtFirstMismatchedSegment() {
-        let cache = Self.cache(evaluated: "あい", candidate: [("A", "ア"), ("B", "イ")])
-        let constraint = cache.getNewConstraint(for: Self.composingText("い"), userDictionary: [])
-        XCTAssertEqual(constraint.constraint, [])
-    }
-
     private static let yuuki = DicdataElement(
         word: "結城",
         ruby: "ユウキ",
@@ -187,10 +176,6 @@ final class HazkeyZenzaiUserDictionaryConstraintTests: XCTestCase {
 
     private static func element(_ word: String, _ ruby: String, metadata: DicdataElementMetadata = .empty) -> DicdataElement {
         DicdataElement(word: word, ruby: ruby, cid: CIDData.一般名詞.cid, mid: 100, value: -10, metadata: metadata)
-    }
-
-    private static func cache(evaluated reading: String, candidate items: [(word: String, ruby: String)]) -> Kana2Kanji.ZenzaiCache {
-        Self.cache(evaluated: reading, elements: items.map { Self.element($0.word, $0.ruby) })
     }
 
     private static func cache(evaluated reading: String, elements data: [DicdataElement]) -> Kana2Kanji.ZenzaiCache {

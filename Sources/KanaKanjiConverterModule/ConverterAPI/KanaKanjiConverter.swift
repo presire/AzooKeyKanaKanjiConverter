@@ -12,18 +12,15 @@ public import Foundation
 import SwiftUtils
 
 // [Hazkey Community Patch]
-// Zenzai要求中でカーソル途中のときだけ変換対象をカーソルまでの読みに切り詰める純関数
-//
-// Zenzaiを使わない要求では全文がそのまま返るため上流の挙動は変わらない
 extension Kana2Kanji {
-    /// Zenzai要求中でカーソル途中のときだけ変換対象をカーソルまでの読みに切り詰める
+    /// Zenzai要求中でカーソルが途中の場合のみ、変換対象をカーソルまでの読みに切り詰める
     ///
-    /// Zenzaiを使わない要求では全文がそのまま返るため上流の挙動は変わらない
+    /// Zenzaiを使用しない要求では全文をそのまま返すため、上流の挙動は変わらない
     ///
     /// - Parameters:
     ///   - inputData: 変換対象の入力
     ///   - zenzaiRequested: Zenzai変換が要求されているかどうか
-    /// - Returns: 後処理とセッション状態の保存に使う変換対象
+    /// - Returns: 後処理とセッション状態の保存に使用する変換対象
     /// - Note: [Hazkey Community Patch]
     static func hazkeyConversionTarget(for inputData: ComposingText, zenzaiRequested: Bool) -> ComposingText {
         (zenzaiRequested && !inputData.isAtEndIndex) ? inputData.prefixToCursorPosition() : inputData
@@ -42,12 +39,13 @@ public final class KanaKanjiConverter {
     }
 
     private let converter: Kana2Kanji
-    // @testableなテストからlatticeIsFromZenzaiを操作するためにinternalとする
+    // [Hazkey Community Patch]
+    // @testableなテストからラティスの出所を操作するためinternalにする
     struct ConversionSessionState {
         var previousInputData: ComposingText?
-        /// 現在のラティスがall_zenzaiで作られたものかどうかを示す
+        /// 現在のラティスがZenzai経路で作成されたかどうかを示す
         ///
-        /// 非Zenzai経路で差分更新に再利用すると候補が失われるため作り直しの判定に使う
+        /// 非Zenzai経路の差分更新で再利用すると候補が失われるため、再作成の判定に使用する
         ///
         /// - Note: [Hazkey Community Patch]
         var latticeIsFromZenzai = false
@@ -67,14 +65,15 @@ public final class KanaKanjiConverter {
         self.converter = .init(dicdataStore: dicdataStore)
         self.dicdataStoreState = dicdataStore.prepareState()
     }
-    /// 辞書と単一の補助辞書から変換器を作る
+    /// 辞書と単一の補助辞書から変換器を作成する
     ///
-    /// 複数補助辞書版への互換窓口で補助辞書は先頭ソースとして登録される
+    /// 複数の補助辞書に対応した実装への互換窓口で、補助辞書は先頭ソースとして登録される
     ///
     /// - Parameters:
     ///   - dictionaryURL: システム辞書の置き場
     ///   - supplementalDictionaryURL: 補助辞書の置き場 (nilの場合は補助辞書なし)
     ///   - preloadDictionary: 辞書を先読みするかどうか
+    /// - Note: [Hazkey Community Patch]
     public convenience init(dictionaryURL: URL, supplementalDictionaryURL: URL? = nil, preloadDictionary: Bool = false) {
         let dicdataStore = DicdataStore(
             dictionaryURL: dictionaryURL,
@@ -83,15 +82,15 @@ public final class KanaKanjiConverter {
         )
         self.init(dicdataStore: dicdataStore)
     }
-    /// 辞書と複数の補助辞書ソースから変換器を作る
+    /// 辞書と複数の補助辞書ソースから変換器を作成する
     ///
-    /// ソースは構築時に固定されIDの重複や不正なIDでは失敗する
+    /// ソースは構築時に固定され、IDの重複や不正なIDがある場合は失敗する
     ///
     /// - Parameters:
     ///   - dictionaryURL: システム辞書の置き場
     ///   - supplementalDictionaries: 補助辞書ソースの宣言順の一覧
     ///   - preloadDictionary: 辞書を先読みするかどうか
-    /// - Throws: ソースが空やID重複や不正IDの場合はSupplementalDictionaryConfigurationError
+    /// - Throws: ソースが空の場合やIDが重複・不正な場合はSupplementalDictionaryConfigurationError
     public convenience init(
         dictionaryURL: URL,
         supplementalDictionaries: [SupplementalDictionarySource],
@@ -126,10 +125,10 @@ public final class KanaKanjiConverter {
     private var activeSessionID = KanaKanjiConverter.defaultSessionID
     /// Zenzaiのためのzenzモデル
     private var zenz: Zenz?
-    /// 開いている訂正履歴 (保存先・モデル・バックエンドの組で使い回す)
+    /// 開いている訂正履歴 (保存先・モデル・バックエンドの組で再利用する)
     ///
     /// - Note: [Hazkey Community Patch]
-    ///   Linuxのllama.cpp直接経路に対応するため、バックエンドはライブラリのURLではなく識別子で持つ
+    ///   Linuxのllama.cpp直接経路に対応するため、バックエンドはライブラリのURLではなく識別子で保持する
     private var nagamochiHistory: (directory: URL, model: URL, backend: String, store: NagamochiCorrectionHistory)?
     private var nagamochiSearchDictionary: (terms: Set<NagamochiCorrectionTerm>, state: DicdataStoreState)?
     private var nagamochiMemoizedCheckpointID: UUID?
@@ -139,11 +138,11 @@ public final class KanaKanjiConverter {
     private var zenzaiPersonalization: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?
     public private(set) var zenzStatus: String = ""
     private var dicdataStoreState: DicdataStoreState
-    /// requestCandidatesの呼び出し深さ (計測有効時のみ更新する)
+    /// 変換要求の呼び出し深さ (計測有効時のみ更新する)
     ///
     /// - Note: [Hazkey Community Patch]
     private var perfRequestDepth = 0
-    /// 深さ1のprocessResult実行中に完了したニューラル予測の時間 (ナノ秒、計測有効時のみ更新する)
+    /// 変換結果の処理中 (深さ1) に完了したニューラル予測の時間 (ナノ秒、計測有効時のみ更新する)
     ///
     /// - Note: [Hazkey Community Patch]
     private var perfNestedNeuralPredictionNanoseconds: UInt64 = 0
@@ -152,7 +151,8 @@ public final class KanaKanjiConverter {
         self.sessions[self.activeSessionID] ?? .init()
     }
 
-    // @testableなテストからセッション状態を操作するためにinternalとする
+    // [Hazkey Community Patch]
+    // @testableなテストからセッション状態を操作するためinternalにする
     func updateCurrentSessionState(_ update: (inout ConversionSessionState) -> Void) {
         var state = self.currentSessionState
         update(&state)
@@ -246,8 +246,8 @@ public final class KanaKanjiConverter {
         _ candidate: Candidate, replacing previousCandidate: Candidate? = nil, options: ConvertRequestOptions
     ) throws -> Bool {
         // [Hazkey Community Patch]
-        // Zenzaiが無効なときはモデルを読み込まない
-        // Linuxは通常のZenzai経路で再帰型モデルを使うため、読み込んだモデルで再帰型かどうかを判定する
+        // Zenzaiが無効な場合はモデルを読み込まない
+        // Linuxは通常のZenzai経路で再帰型モデルを使用するため、読み込んだモデルで再帰型かどうかを判定する
         guard options.zenzaiMode.enabled, options.learningType.needUpdateMemory, candidate.isLearningTarget,
               previousCandidate?.text != candidate.text,
               options.zenzaiMode.correctionHistoryDirectory != nil,
@@ -287,7 +287,7 @@ public final class KanaKanjiConverter {
     /// - Parameters:
     ///   - mode: Zenzaiの設定 (保存先とモデルを含む)
     ///   - isRecurrent: 読み込んだモデルが再帰型かどうか
-    /// - Returns: 訂正履歴 (保存先が無いときと再帰型でないときはnil)
+    /// - Returns: 訂正履歴 (保存先が無い場合と再帰型でない場合はnil)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Linuxのllama.cpp直接経路に対応
@@ -330,7 +330,7 @@ public final class KanaKanjiConverter {
         self.nagamochiMemoizedCheckpointID = nil
         _ = self.zenz?.selectCorrectionCheckpoint(nil)
         self.purgeZenzaiMemoizationCache()
-        // 消した記録の状態で評価した候補を再利用しないよう、記録を使った変換のキャッシュは履歴が変わったものとして扱う
+        // 消した記録の状態で評価した候補を再利用しないため、記録を使用した変換のキャッシュは履歴が変わったものとして扱う
         self.sessions = self.sessions.mapValues { state in
             guard state.nagamochiCheckpointID != nil else { return state }
             var next = state
@@ -344,13 +344,13 @@ public final class KanaKanjiConverter {
     ///
     /// 保存先の全てのモデル・バックエンドの訂正履歴を調べ、記録した訂正または別名の読みと表記が一致する記録を消す
     ///
-    /// 1件以上消したときは訂正履歴のキャッシュも捨てる
+    /// 1件以上消した場合は訂正履歴のキャッシュも捨てる
     ///
     /// - Parameters:
     ///   - terms: 消す語の読みと表記 (読みはカタカナへ正規化して比べる)
     ///   - directory: 訂正履歴の保存先 (学習データのディレクトリ)
     /// - Returns: 消した記録の件数
-    /// - Throws: 訂正履歴を書き換えられなかったとき (残りの保存先も処理してから最初のエラーを投げる)
+    /// - Throws: 訂正履歴を書き換えられなかった場合 (残りの保存先も処理してから最初のエラーを投げる)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   学習データの削除と連動させるために追加
@@ -484,14 +484,16 @@ public final class KanaKanjiConverter {
 
     /// Zenzaiモデルを取得する
     ///
-    /// 要求された重みとデバイス構成がキャッシュと一致すれば再利用し異なる構成が要求された場合は作り直す
+    /// 要求された重みとデバイス構成がキャッシュと一致すれば再利用し、異なる構成が要求された場合は再作成する
     ///
     /// - Parameters:
     ///   - modelURL: Zenzaiモデルの重みファイルパス
     ///   - deviceConfig: GGMLバックエンドデバイス構成 (GPUオフロード層数・デバイス名)
-    ///     ConvertRequestOptions.ZenzaiMode.deviceConfigから伝播する
+    ///
+    ///     ConvertRequestOptions.ZenzaiModeのデバイス構成から伝播する
     ///   - backend: 推論バックエンドの種別 (上流のNagamochi対応で追加)
     /// - Returns: 利用可能なZenzaiモデル (読込に失敗した場合はnil)
+    /// - Note: [Hazkey Community Patch]
     package func getModel(modelURL: URL, deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig(), backend: ZenzaiBackend = .zenz) -> Zenz? {
         // [Hazkey Community Patch]
         // 呼び出し元に関わらずモデル取得の時間と結果を記録する
@@ -573,6 +575,7 @@ public final class KanaKanjiConverter {
         ) {
             return cachedPrediction
         }
+        // [Hazkey Community Patch]
         guard let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig, backend: options.zenzaiMode.backend) else {
             self.invalidatePredictiveInputCache()
             print("zenz-v3 model unavailable")
@@ -622,6 +625,7 @@ public final class KanaKanjiConverter {
                 debug("zenz mode is disabled")
                 return []
             }
+            // [Hazkey Community Patch]
             guard let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig, backend: options.zenzaiMode.backend) else {
                 debug("zenz model unavailable")
                 return []
@@ -679,7 +683,7 @@ public final class KanaKanjiConverter {
     ///   - shortcuts: ユーザショートカットエントリです。Rubyに完全一致する場合のみ利用されます。こちらも現実的な件数に抑えてください。
     public func importDynamicUserDictionary(_ dicdata: [DicdataElement], shortcuts: [DicdataElement] = []) {
         // [Hazkey Community Patch]
-        // 変更前か変更後に語があれば、前の辞書から作った変換結果を全セッションで捨てる
+        // 変更前か変更後に語があれば、前の辞書から作成した変換結果を全セッションで捨てる
         let hadEntries = !self.dicdataStoreState.dynamicUserDictionary.isEmpty
             || !self.dicdataStoreState.dynamicUserShortcuts.isEmpty
         self.dicdataStoreState.importDynamicUserDictionary(dicdata, shortcuts: shortcuts)
@@ -699,6 +703,8 @@ public final class KanaKanjiConverter {
     /// 先頭の補助辞書が利用可能かどうかを示す
     ///
     /// ディレクトリ欠落やcharID.chid不一致で無効化された場合はfalse
+    ///
+    /// - Note: [Hazkey Community Patch]
     public var isSupplementalDictionaryAvailable: Bool {
         self.converter.dicdataStore.hasSupplementalDictionary
     }
@@ -715,7 +721,7 @@ public final class KanaKanjiConverter {
 
     /// 指定IDの補助辞書が登録済みかつ検証済みかどうかを示す
     ///
-    /// 実行時の有効と無効には依存しない
+    /// 実行時の有効・無効には依存しない
     ///
     /// - Parameter id: 補助辞書ソースのID
     /// - Returns: 登録済みかつ検証済みの場合のみtrue
@@ -743,9 +749,9 @@ public final class KanaKanjiConverter {
         return true
     }
 
-    /// 補助辞書の有効フラグや動的ユーザ辞書が変わった後に、変更前の辞書から作った変換結果を再利用しないよう全セッションで破棄する
+    /// 補助辞書の有効フラグや動的ユーザ辞書の変更後、変更前の辞書から作成した変換結果を再利用しないため、全セッションで破棄する
     ///
-    /// 利用者が明示的に受け入れた予測候補と学習用の直前の確定語だけは保持する
+    /// 利用者が明示的に受け入れた予測候補と、学習用の直前の確定語のみ保持する
     private func invalidateDictionaryDependentCaches() {
         self.purgeZenzaiMemoizationCache()
         self.sessions = self.sessions.mapValues { state in
@@ -768,10 +774,11 @@ public final class KanaKanjiConverter {
         }
     }
 
-    /// 候補を未確定入力に受け入れる。
-    /// 候補の方が長い場合は残りの読みを入力へ追加し、以降の変換と予測を受け入れた表記で始まるものに制約する。
+    /// 候補を未確定入力に受け入れる
+    ///
+    /// 候補の方が長い場合は残りの読みを入力へ追加し、以降の変換と予測を受け入れた表記で始まるものに制約する
     /// - Parameters:
-    ///   - candidate: 受け入れる候補。`ConversionResult` の変換候補か予測候補を渡す。
+    ///   - candidate: 受け入れるConversionResultの変換候補か予測候補
     ///   - composingText: 候補を受け入れる未確定入力。
     /// - Returns: 候補が現在の入力に適用でき、入力と制約を更新した場合は `true`。それ以外は `false`。
     /// - Note:
@@ -779,6 +786,7 @@ public final class KanaKanjiConverter {
     ///   受け入れた表記による先頭の制約は Zenzai の変換でだけ使われる。
     /// - Note: [Hazkey Community Patch]
     ///   読みが入力に収まる候補も受け入れ、打ちかけのローマ字は入力に残し、カーソルは末尾へ移動する
+    ///
     ///   読みが入力より長い候補は、カーソルが途中にある場合と、打ちかけのローマ字を英字のまま含む場合は受け入れない
     ///
     ///   受け入れた候補は段として重ねて保持し、読みがより短く、読みと表記が新しい候補の先頭に一致する段を残す
@@ -832,7 +840,7 @@ public final class KanaKanjiConverter {
     /// カーソル位置は考慮しないため、カーソルまでを変換する場合はカーソルまでの入力を渡す
     ///
     /// - Parameter composingText: 現在の未確定入力
-    /// - Returns: 受け入れた候補が無い場合や、読みが先頭に残っていない場合は`nil`
+    /// - Returns: 受け入れた候補が無い場合や、読みが先頭に残っていない場合はnil
     public func acceptedPrefixCandidate(for composingText: ComposingText) -> Candidate? {
         self.currentSessionState.zenzaiCache?.prefixCandidate(remainingIn: composingText)
     }
@@ -904,6 +912,7 @@ public final class KanaKanjiConverter {
 
     /// 確定操作後の学習メモリの更新を確定させます。
     /// - Throws: 学習データの保存に失敗した場合
+    /// - Note: [Hazkey Community Patch]
     public func commitUpdateLearningData() throws {
         try self.dicdataStoreState.saveMemory()
     }
@@ -913,7 +922,7 @@ public final class KanaKanjiConverter {
         self.dicdataStoreState.forgetMemory(candidate)
     }
 
-    /// 指定した読みと表記と接続IDに完全一致する学習メモリだけを削除する
+    /// 指定した読みと表記と接続IDに完全一致する学習メモリのみを削除する
     ///
     /// - Parameters:
     ///   - reading: 削除対象の読み
@@ -921,7 +930,8 @@ public final class KanaKanjiConverter {
     ///   - lcid: 削除対象の左接続ID
     ///   - rcid: 削除対象の右接続ID
     /// - Throws: 学習メモリの保存先が無い場合や削除の保存に失敗した場合
-    /// - Note: 学習を更新しない設定でも永続化済みの学習は変換に使われるため、明示的な削除は学習種別によらず実行する
+    /// - Note: [Hazkey Community Patch]
+    ///   学習を更新しない設定でも永続化済みの学習は変換に使用されるため、明示的な削除は学習種別によらず実行する
     public func forgetLearningMemory(reading: String, word: String, lcid: Int, rcid: Int) throws {
         try self.dicdataStoreState.forgetLearningMemory(
             exactly: .init(reading: reading, word: word, lcid: lcid, rcid: rcid)
@@ -944,7 +954,7 @@ public final class KanaKanjiConverter {
 
     /// 永続化済み学習メモリを1回の走査でまとめて取得する
     ///
-    /// learningMemoryEntries(offset:limit:)と異なりlimitを丸めず指定件数に達した時点で走査を打ち切る
+    /// learningMemoryEntries(offset:limit:)と異なり、件数の上限を丸めず、指定件数に達した時点で走査を打ち切る
     ///
     /// - Parameter limit: 取得件数の上限 (負の場合は0として扱う)
     /// - Returns: 取得したページ
@@ -955,23 +965,23 @@ public final class KanaKanjiConverter {
 
     /// 永続化済み学習メモリから指定した読みに完全一致するエントリのキーを取得する
     ///
-    /// 変換経路がキャッシュしているmemory LOUDSを用いたポイント照会なので保存件数に依存しない
+    /// 変換経路がキャッシュしている学習データ用のLOUDSを用いたポイント照会のため、保存件数に依存しない
     ///
     /// 一時記憶 (未永続化の学習) は含まない
     ///
-    /// 一時記憶はpendingLearningMemoryKeys(exactReadings:) で取得する
+    /// 一時記憶はpendingLearningMemoryKeys(exactReadings:)で取得する
     ///
     /// - Parameter exactReadings: 完全一致で探す読みの一覧
     /// - Returns: 読みと表記と品詞IDのキーの一覧
-    /// - Throws: 学習データの置き場が無い場合や停止中や破損の場合
-    /// - Note: memoryDirectoryURLはrequestCandidates(_:options:)の内部で遅延適用されるためプロファイル切替直後は変換要求の**後**に呼ぶ必要がある
+    /// - Throws: 学習データの置き場が無い場合、停止中の場合、破損している場合
+    /// - Note: 学習データの保存先はrequestCandidates(_:options:)の内部で遅延適用されるため、プロファイル切替直後は変換要求の**後**に呼ぶ必要がある
     public func persistedLearningMemoryKeys(exactReadings: [String]) throws -> [PersistedLearningMemoryKey] {
         try self.dicdataStoreState.persistedLearningMemoryKeys(exactReadings: exactReadings)
     }
 
     /// 一時記憶から指定した読みに完全一致する学習エントリのキーを取得する
     ///
-    /// 永続化前の未確定の学習だけを対象とし、ディスクの読み出しは行わない
+    /// 永続化前の未確定の学習のみを対象とし、ディスクの読み出しは行わない
     ///
     /// - Parameter exactReadings: 完全一致で探す読みの一覧
     /// - Returns: 読みと表記と品詞IDのキーの一覧
@@ -1223,7 +1233,7 @@ public final class KanaKanjiConverter {
             return []
         }
         // [Hazkey Community Patch]
-        // ニューラル予測全体 (別セッションのrequestCandidatesを含む) をL4の親として計測し、深さ1のprocessResultから差し引けるよう積算する
+        // ニューラル予測全体 (別セッションの変換要求を含む) をL4の親として計測し、深さ1の変換結果の処理から差し引くために積算する
         let perf = ZenzInferencePerf.shared
         let neuralStart = perf.now()
         let recordNestedNeural = neuralStart != 0 && self.perfRequestDepth == 1
@@ -1417,7 +1427,7 @@ public final class KanaKanjiConverter {
     }
 
     // [Hazkey Community Patch]
-    // 固定の表記に、残りの読みの先頭から始まる語と残りの読み全体のかな表記をつないだ候補を作る
+    // 固定の表記に、残りの読みの先頭から始まる語と残りの読み全体のかな表記をつないだ候補を作成する
     private func candidatesFollowingPinnedPrefix(_ pinned: Candidate, inputData: ComposingText, lattice: Lattice, options: ConvertRequestOptions, seenCandidates: Set<String>) -> [Candidate] {
         let pinnedCount = pinned.data.reduce(0) { $0 + $1.ruby.count }
         // Latticeの添字は範囲外でトラップするため、残りの読みがある時のみ進む
@@ -1482,7 +1492,7 @@ public final class KanaKanjiConverter {
     ///   現在の実装は非常に複雑な方法で候補の順序を決定している。
     private func processResult(inputData: ComposingText, result: (result: LatticeNode, lattice: Lattice), options: ConvertRequestOptions) -> ConversionResult {
         // [Hazkey Community Patch]
-        // 深さ1でのみprocessResultの全体時間を計り、実行中のニューラル予測時間を除いた排他時間をL3へ記録する
+        // 深さ1でのみ変換結果の処理全体の時間を計り、その処理中に実行したニューラル予測の時間を除いた排他時間をL3へ記録する
         let perf = ZenzInferencePerf.shared
         let measureL3 = perf.enabled && self.perfRequestDepth == 1
         let processStart = measureL3 ? perf.now() : 0
@@ -1511,8 +1521,8 @@ public final class KanaKanjiConverter {
         let clauseResult = result.result.getCandidateData()
         if clauseResult.isEmpty {
             // [Hazkey Community Patch]
-            // 予測なしの要求 ([Space]の変換など) は予測候補を作らないため、入力中に作った予測候補のキャッシュを消さない
-            // [Esc]で入力中の表示へ戻したとき、同じ予測候補を返すため (以下の予測候補のキャッシュの消去・更新も同じ条件にする)
+            // 予測なしの要求 ([Space]の変換等) は予測候補を作成しないため、入力中に作成した予測候補のキャッシュを消さない
+            // [Esc]で入力中の表示へ戻した時に同じ予測候補を返すため (以下の予測候補のキャッシュの消去・更新も同じ条件にする)
             if options.requireJapanesePrediction.isEnabled {
                 self.invalidateStablePredictionCandidateCache()
             }
@@ -1738,7 +1748,7 @@ public final class KanaKanjiConverter {
         }
 
         // [Hazkey Community Patch]
-        // 予測なしの要求ではpredictionResultsが常に空で、更新するとキャッシュが消えるため、予測ありの要求でだけ更新する
+        // 予測なしの要求では予測候補が常に空で、更新するとキャッシュが消えるため、予測ありの要求でのみ更新する
         if options.requireJapanesePrediction.isEnabled {
             self.updateStablePredictionCandidateCache(inputData: inputData, inputStyle: inputStyle, candidates: predictionResults)
         }
@@ -1838,12 +1848,13 @@ public final class KanaKanjiConverter {
     /// - Parameters:
     ///   - inputData: 変換対象のInputData。
     ///   - N_best: 計算途中で保存する候補数。実際に得られる候補数とは異なる。
-    ///   - conversionTarget: ラティス構築とセッション状態の保存に使う変換対象
+    ///   - conversionTarget: ラティス構築とセッション状態の保存に使用する変換対象
     /// - Returns:
     ///   結果のラティスノードと、計算済みノードの全体
+    /// - Note: [Hazkey Community Patch]
     private func convertToLattice(_ inputData: ComposingText, N_best: Int, zenzaiMode: ConvertRequestOptions.ZenzaiMode, needTypoCorrection: Bool, useCorrectionHistory: Bool, conversionTarget: ComposingText) -> (result: LatticeNode, lattice: Lattice)? {
         // [Hazkey Community Patch]
-        // カーソル位置0では変換対象が空になるため全文の入力があっても何もしない
+        // カーソル位置0では変換対象が空になるため、全文の入力があっても何もしない
         if conversionTarget.convertTarget.isEmpty {
             return nil
         }
@@ -1851,14 +1862,14 @@ public final class KanaKanjiConverter {
         // FIXME: enable cache based zenzai
         if zenzaiMode.enabled, let model = self.getModel(modelURL: zenzaiMode.weightURL, deviceConfig: zenzaiMode.deviceConfig, backend: zenzaiMode.backend) {
             // [Hazkey Community Patch]
-            // Zenzai分岐の回数を記録する (時間は既存のdraftNanosecondsとinferenceNanosecondsに入る)
+            // Zenzai分岐の回数を記録する (時間は下書きの作成時間と推論時間に入る)
             let perf = ZenzInferencePerf.shared
             if perf.enabled {
                 perf.count { $0.zenzaiLatticeCount += 1 }
             }
             let checkpointID: UUID?
             // [Hazkey Community Patch]
-            // Linuxは通常のZenzai経路で再帰型モデルを使うため、読み込んだモデルでも判定する
+            // Linuxは通常のZenzai経路で再帰型モデルを使用するため、読み込んだモデルでも判定する
             if !zenzaiMode.backend.isRecurrent && !model.isRecurrent {
                 checkpointID = nil
             } else if useCorrectionHistory, let store = try? self.correctionHistory(for: zenzaiMode, isRecurrent: model.isRecurrent) {
@@ -1887,7 +1898,7 @@ public final class KanaKanjiConverter {
             )
             self.updateCurrentSessionState {
                 // [Hazkey Community Patch]
-                // all_zenzaiはカーソルまでの読みのラティスを作るためセッションにはカーソルまでの読みを保存しZenzai由来の印を残す
+                // Zenzai経路はカーソルまでの読みのラティスを作成するため、セッションにはカーソルまでの読みを保存し、Zenzai由来の印を残す
                 $0.previousInputData = conversionTarget
                 $0.latticeIsFromZenzai = true
                 $0.zenzaiCache = cache
@@ -1898,7 +1909,7 @@ public final class KanaKanjiConverter {
 
         // [Hazkey Community Patch]
         // Zenzai以外の4分岐のみ深さ1でL3の格子構築時間と分岐回数を記録する
-        // Zenzai分岐のgetModelはL4のためこの区間の外で終える
+        // Zenzai分岐のgetModelはL4のため、この区間の外で終える
         let perf = ZenzInferencePerf.shared
         let measureL3 = perf.enabled && self.perfRequestDepth == 1
         let latticeStart = measureL3 ? perf.now() : 0
@@ -1931,7 +1942,8 @@ public final class KanaKanjiConverter {
         }
 
         // [Hazkey Community Patch]
-        // Zenzaiが作ったラティスはキャッシュ命中時に先頭の列だけ、通常時もbest-1の制約付き探索の結果であり差分更新に使うと候補が失われるため作り直す
+        // Zenzaiが作成したラティスは、キャッシュ命中時は先頭の列のみで、通常時も最良の1件の制約付き探索の結果
+        // 差分更新に使用すると候補が失われるため再作成する
         if self.currentSessionState.latticeIsFromZenzai {
             if measureL3 {
                 latticeBranch = .all
@@ -2053,7 +2065,7 @@ public final class KanaKanjiConverter {
             return ConversionResult(mainResults: [], predictionResults: [], englishPredictionResults: [], firstClauseResults: [])
         }
         // [Hazkey Community Patch]
-        // 計測有効時のみrequestCandidatesの深さを追い、L3の項目を深さ1でのみ記録する
+        // 計測有効時のみ変換要求の深さを追い、L3の項目を深さ1でのみ記録する
         let perf = ZenzInferencePerf.shared
         let perfEnabled = perf.enabled
         let measureL3: Bool
@@ -2082,7 +2094,7 @@ public final class KanaKanjiConverter {
         }
         let needTypoCorrection = self.isClassicTypoCorrectionEnabled(options)
         // [Hazkey Community Patch]
-        // Zenzai要求中でカーソル途中のときは後処理とセッション状態をカーソルまでの読みで扱う
+        // Zenzai要求中でカーソル途中の場合は、後処理とセッション状態をカーソルまでの読みで扱う
         let conversionTarget = Kana2Kanji.hazkeyConversionTarget(for: inputData, zenzaiRequested: options.zenzaiMode.enabled)
 
         guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode,

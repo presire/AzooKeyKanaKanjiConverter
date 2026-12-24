@@ -1,4 +1,5 @@
 #if Zenzai || ZenzaiCPU
+// [Hazkey Community Patch]
 // Zenzai/ZenzaiCPUが有効でない場合、llama-mock.swiftの実装が利用される
 import llama
 #endif
@@ -23,17 +24,17 @@ public struct ZenzLlamaPerf: Sendable, Equatable {
     public var apiCalls = 0
     /// 計時した公開APIの入口から出口までの合計時間 (ナノ秒)
     public var apiNanoseconds: UInt64 = 0
-    /// apiNanosecondsの内の計測済みホスト待機の合計 (ナノ秒)
+    /// 公開APIの合計時間の内、計測済みホスト待機の合計 (ナノ秒)
     public var waitNanoseconds: UInt64 = 0
-    /// 段階ごとの壁時計 (要素数は0またはphaseCount、llama_hz_phaseの順)
+    /// 段階ごとの壁時計時間 (要素数は0または段階の数、llama_hz_phaseの順)
     ///
-    /// 計測を積算する時にphaseCountへ広げる
+    /// 計測を積算する時に段階の数へ広げる
     public var phaseNanoseconds: [UInt64] = []
-    /// 段階ごとの待機 (要素数は0またはphaseCount)
+    /// 段階ごとの待機 (要素数は0または段階の数)
     ///
-    /// 計測を積算する時にphaseCountへ広げる
+    /// 計測を積算する時に段階の数へ広げる
     public var phaseWaitNanoseconds: [UInt64] = []
-    /// COMPUTEの内数: CPUバックエンドで演算したsplitの時間 (ナノ秒)
+    /// COMPUTE段階の内数: CPUバックエンドで演算した分割区間の時間 (ナノ秒)
     public var cpuSplitNanoseconds: UInt64 = 0
     /// 参考値: Vulkan計算キューのコマンドバッファ別区間の和 (層の和に入れない)
     public var gpuSpanNanoseconds: UInt64 = 0
@@ -43,9 +44,9 @@ public struct ZenzLlamaPerf: Sendable, Equatable {
     public var graphBuildCount = 0
     /// グラフを再利用した回数
     public var graphReuseCount = 0
-    /// splitの数
+    /// 分割区間の数
     public var splitCount = 0
-    /// CPUで演算したsplitの数
+    /// CPUで演算した分割区間の数
     public var cpuSplitCount = 0
     /// GPU区間を計測した回数
     public var gpuSpansMeasured = 0
@@ -91,7 +92,7 @@ public struct ZenzLlamaPerf: Sendable, Equatable {
     }
 }
 
-/// 1要求分の値を`ZenzInferencePerf.consumeCounters()`で取り出す
+/// 1要求分の値をZenzInferencePerf.consumeCounters()で取り出す
 public struct ZenzInferencePerfCounters: Sendable, Equatable {
     /// llama_decodeの実行回数
     public var inferenceCount = 0
@@ -105,9 +106,9 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var redraftCount = 0
     /// 評価結果が.retryで同じ下書きの別候補を評価し直した回数
     public var retryCount = 0
-    /// 下書き (kana2lattice) を作った回数 (下書きキャッシュのヒットは含まない)
+    /// 下書き (kana2lattice) を作成した回数 (下書きキャッシュのヒットは含まない)
     public var draftCount = 0
-    /// リッチ評価の代替制約から下書きを作った回数 (draftCountとは別に数える)
+    /// 候補一覧用の評価の代替制約から下書きを作成した回数 (下書きの作成回数とは別に数える)
     public var alternativeDraftCount = 0
     /// 下書きの作成時間の合計 (代替制約の下書きを含む)
     public var draftNanoseconds: UInt64 = 0
@@ -121,15 +122,15 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var draftConversionCacheMissCount = 0
     public var promptTokenCacheHitCount = 0
     public var promptTokenCacheMissCount = 0
-    /// リッチ評価の推論回数
+    /// 候補一覧用の評価の推論回数
     public var richInferenceCount = 0
-    /// リッチ評価でモデルに読ませたトークン数
+    /// 候補一覧用の評価でモデルに読ませたトークン数
     public var richFedTokenCount = 0
-    /// リッチ評価で、前回の評価のロジットを使い回したため読ませずに済んだトークン数
+    /// 候補一覧用の評価で、前回の評価のロジットを再利用したため読ませずに済んだトークン数
     public var richReusedTokenCount = 0
-    /// リッチ評価のうち、全ての位置で前回の評価のロジットを使い回し、モデルを実行しなかった回数
+    /// 候補一覧用の評価のうち、全ての位置で前回の評価のロジットを再利用し、モデルを実行しなかった回数
     public var richFullyReusedCount = 0
-    /// リッチ評価の推論時間の合計
+    /// 候補一覧用の評価の推論時間の合計
     public var richInferenceNanoseconds: UInt64 = 0
     /// llama_hz_perf_consumeがtrueを返した回の値の積算
     public var llamaPerf = ZenzLlamaPerf()
@@ -137,32 +138,33 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var llamaPerfUnavailableCount = 0
     /// llama.cppの計時値を利用できるかどうか
     public var llamaPerfAvailable: Bool { self.llamaPerfUnavailableCount == 0 }
-    /// consumeがtrueでapi_calls > 0かつwait_measured == 0だった回数
+    /// llama_hz_perf_consumeがtrueでapi_calls > 0かつwait_measured == 0だった回数
     public var llamaWaitUnmeasuredCount = 0
     /// 待機の計時値が欠測していないかどうか
     public var llamaWaitMeasured: Bool { self.llamaWaitUnmeasuredCount == 0 }
-    /// AKKCから呼ぶllama_memory_seq_* の前後の時間 (ナノ秒)
+    /// AKKCから呼ぶllama_memory_seq_*の前後の時間 (ナノ秒)
     public var llamaMemoryOpNanoseconds: UInt64 = 0
     /// requestCandidates内のupdateIfRequiredの時間 (深さ1のみ、ナノ秒)
     public var dicdataUpdateNanoseconds: UInt64 = 0
     /// convertToLatticeのZenzai以外の4分岐の時間 (深さ1のみ、ナノ秒)
     public var latticeNanoseconds: UInt64 = 0
-    /// convertToLatticeの全分岐の回数 (深さ1のみ)
+    /// convertToLatticeの新規計算の分岐の回数 (深さ1のみ)
     public var latticeAllCount = 0
     /// convertToLatticeの変化なし分岐の回数 (深さ1のみ)
     public var latticeNoChangeCount = 0
-    /// convertToLatticeのafterComplete分岐の回数 (深さ1のみ)
+    /// convertToLatticeの文節確定後の分岐の回数 (深さ1のみ)
     public var latticeAfterCompleteCount = 0
-    /// convertToLatticeのchanged分岐の回数 (深さ1のみ)
+    /// convertToLatticeの末尾の差分を反映する分岐の回数 (深さ1のみ)
     public var latticeChangedCount = 0
     /// convertToLatticeのZenzai分岐に入った回数 (深さを限定しない)
     ///
     /// L3の4つの分岐の回数は深さ1のみを数えるため、深さの条件が異なる
+    ///
     /// 5つの合計を最外の要求の数として扱わない
     public var zenzaiLatticeCount = 0
-    /// processResultからneuralPredictionNanosecondsを除いた時間 (深さ1のみ、ナノ秒)
+    /// processResultの時間からニューラル予測の時間を除いた値 (深さ1のみ、ナノ秒)
     public var processResultNanoseconds: UInt64 = 0
-    /// getPredictionCandidate内のニューラル予測の時間 (中の別セッションのrequestCandidatesを含む、ナノ秒)
+    /// getPredictionCandidate内のニューラル予測の時間 (中の別セッションの変換要求を含む、ナノ秒)
     public var neuralPredictionNanoseconds: UInt64 = 0
     /// getModelの時間 (呼び出し元に関わらず、ナノ秒)
     public var modelLoadNanoseconds: UInt64 = 0
@@ -184,13 +186,13 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var checkpointCount = 0
     /// matchingNagamochiTermsの時間 (ナノ秒)
     public var nagamochiTermsNanoseconds: UInt64 = 0
-    /// deadlineExpired() がtrueを返した回数 (計測有効時)
+    /// deadlineExpired()がtrueを返した回数 (計測有効時)
     public var deadlineExpiredCount = 0
     /// all_zenzaiに渡した読みの文字数の最大値
     public var readingLength = 0
     /// all_zenzai全体の時間 (ナノ秒)
     public var zenzaiSearchNanoseconds: UInt64 = 0
-    /// 前回の結果から制約を作る時間 (ナノ秒)
+    /// 前回の結果から制約を作成する時間 (ナノ秒)
     public var constraintNanoseconds: UInt64 = 0
     /// 下書きの前にラティスを用意する時間 (ナノ秒)
     public var latticePrepareNanoseconds: UInt64 = 0
@@ -198,7 +200,7 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var candidateBuildNanoseconds: UInt64 = 0
     /// candidateEvaluate全体の時間 (推論を含む、ナノ秒)
     public var evaluationNanoseconds: UInt64 = 0
-    /// モデルの制約を満たす候補を作れずに探索を打ち切った回数
+    /// モデルの制約を満たす候補を作成できずに探索を打ち切った回数
     public var constraintGiveUpCount = 0
 
     public init() {}
@@ -206,14 +208,14 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
 
 /// Zenzai推論の計測値を集めるプロセス共通の入れ物
 ///
-/// 推論時間と推論期限の監視だけを持ち、推論自体は行わない
+/// 推論時間と推論期限の監視のみを持ち、推論自体は行わない
 ///
 /// - Note: [Hazkey Community Patch]
 public final class ZenzInferencePerf: @unchecked Sendable {
     /// 共有インスタンス
     public static let shared = ZenzInferencePerf()
 
-    /// 計測値の更新を直列化する錠
+    /// 計測値の更新を直列化するロック
     private let lock = NSLock()
     /// 積算した推論時間 (ナノ秒)
     private var elapsedNanoseconds: UInt64 = 0
@@ -222,7 +224,7 @@ public final class ZenzInferencePerf: @unchecked Sendable {
 
     /// 推論期限 (ナノ秒、HAZKEY_ZENZAI_DEADLINE_MS設定時のみ有効)
     ///
-    /// elapsedNanosecondsと同じ単調時計を使う
+    /// 推論時間の積算と同じ単調時計を使用する
     ///
     /// - Note: 期限の監視はHAZKEY_PERF_EVIDENCE設定とは独立に動作する
     public let deadlineNanoseconds: UInt64?
@@ -238,14 +240,14 @@ public final class ZenzInferencePerf: @unchecked Sendable {
         )
     }
 
-    /// 環境変数の文字から推論期限をナノ秒に変換する
+    /// 環境変数の文字列から推論期限をナノ秒に変換する
     ///
-    /// 1から2000の整数だけを受け付け、それ以外は期限無効としてnilを返す
+    /// 1から2000の整数のみを受け付け、それ以外は期限無効としてnilを返す
     ///
-    /// - Parameter raw: 環境変数の文字
+    /// - Parameter raw: 環境変数の文字列
     /// - Returns: 推論期限 (ナノ秒、無効時はnil)
     private static func parseDeadlineMilliseconds(_ raw: String?) -> UInt64? {
-        // 未設定や0や範囲外や非数値は全てデッドライン無効として扱いトラップしない
+        // 未設定、0、範囲外、非数値は全て期限無効として扱い、トラップしない
         guard let raw, let value = Int(raw), value >= 1, value <= 2_000 else {
             return nil
         }
@@ -276,17 +278,17 @@ public final class ZenzInferencePerf: @unchecked Sendable {
 
     // [Hazkey Community Patch]
     // 推論の内訳を数える計測 (HAZKEY_PERF_EVIDENCE設定時のみ)
-    // `elapsedNanoseconds`と同じく、呼び出し側が1要求ごとにconsumeCounters() で取り出す
+    // 推論時間の積算と同じく、呼び出し側が1要求ごとにconsumeCounters()で取り出す
     private var counters = ZenzInferencePerfCounters()
 
-    /// 計測が有効なときだけ単調時計の値を返す
+    /// 計測が有効な場合のみ単調時計の値を返す
     ///
     /// 無効時は0を返し、時計を読まない
     func now() -> UInt64 {
         enabled ? DispatchTime.now().uptimeNanoseconds : 0
     }
 
-    /// `now()`で得た開始時刻からの経過時間 (無効時と開始時刻0では0)
+    /// now()で得た開始時刻からの経過時間 (無効時と開始時刻0では0)
     func elapsed(since start: UInt64) -> UInt64 {
         start == 0 ? 0 : DispatchTime.now().uptimeNanoseconds &- start
     }
@@ -308,8 +310,8 @@ public final class ZenzInferencePerf: @unchecked Sendable {
     }
 
     // [Hazkey Community Patch]
-    // A7: リッチ評価でロジット行を使い回したトークン数の累計
-    // HAZKEY_PERF_EVIDENCEの設定に関わらず、使い回しが起きたときだけ数える (テストで使い回しの発生を確かめるため)
+    // 候補一覧用の評価でロジット行を再利用したトークン数の累計
+    // HAZKEY_PERF_EVIDENCEの設定に関わらず、再利用が起きた場合のみ数える (テストで再利用の発生を確かめるため)
     private var richLogitsReusedTokenTotal = 0
 
     func addRichLogitsReusedTokens(_ count: Int) {
@@ -318,7 +320,7 @@ public final class ZenzInferencePerf: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// プロセスの開始からリッチ評価でロジット行を使い回したトークン数の累計
+    /// プロセスの開始から、候補一覧用の評価でロジット行を再利用したトークン数の累計
     public func richLogitsReusedTokenCount() -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -329,7 +331,7 @@ public final class ZenzInferencePerf: @unchecked Sendable {
     ///
     /// HAZKEY_ZENZAI_DEADLINE_MS未設定時は何もしない
     ///
-    /// Zenzai推論を行う独立した入口 (all_zenzaiとZenzPureGreedyDecoder.decodeとZenzInputTextGenerator.generate) の先頭で呼ぶ
+    /// Zenzai推論を行う独立した入口 (all_zenzai、ZenzPureGreedyDecoder.decode、ZenzInputTextGenerator.generate) の先頭で呼ぶ
     public func beginDeadlineWindow() {
         guard deadlineNanoseconds != nil else { return }
         lock.lock()
@@ -339,7 +341,7 @@ public final class ZenzInferencePerf: @unchecked Sendable {
 
     /// 現在の監視区間が期限切れかどうかを返す
     ///
-    /// 期限未設定または区間未開始の場合は常にfalseを返し既存の動作を変えない
+    /// 期限未設定または区間未開始の場合は常にfalseを返し、既存の動作を変えない
     ///
     /// - Returns: 期限切れならtrue
     public func deadlineExpired() -> Bool {
@@ -361,6 +363,8 @@ public final class ZenzInferencePerf: @unchecked Sendable {
 /// GGMLバックエンドデバイスの構成 (ConvertRequestOptions側の定義への別名)
 ///
 /// - Note: 7ka-hiira/AzooKeyKanaKanjiConverterのcommit 8b4befcから移植
+///
+/// - Note: [Hazkey Community Patch]
 public typealias ZenzaiDeviceConfig = ConvertRequestOptions.ZenzaiMode.DeviceConfig
 
 /// GGMLバックエンドデバイスの情報
@@ -376,13 +380,13 @@ public struct GGMLBackendDevice: Sendable {
 
     /// デバイスの種別
     ///
-    /// - Note: igpuはホストメモリを使う内蔵GPUというGGML独自の区分であり、専用メモリのgpuとは区別されるがモデル層のオフロード先として同等に扱える
+    /// - Note: igpuはホストメモリを使用する内蔵GPUというGGML独自の区分であり、専用メモリのgpuとは区別されるがモデル層のオフロード先として同等に扱える
     public enum DeviceType: Sendable {
         /// CPU
         case cpu
         /// 専用メモリを持つGPU
         case gpu
-        /// ホストメモリを使う内蔵GPU (38ef2faによる独自拡張)
+        /// ホストメモリを使用する内蔵GPU (38ef2faによる独自拡張)
         case igpu
         /// その他の加速器
         case accel
@@ -390,7 +394,7 @@ public struct GGMLBackendDevice: Sendable {
         case unknown
     }
 
-    /// 値をそのまま保持する初期化子であり、どのZenzai traitでも使える
+    /// 値をそのまま保持する初期化子であり、Zenzaiのどのトレイトでも使用できる
     ///
     /// 実llama.cppに触れずに仮想デバイスでresolveDeviceConfigをテストするために用意する
     ///
@@ -439,9 +443,9 @@ public struct GGMLBackendDevice: Sendable {
 
 /// 利用可能なGGMLバックエンドデバイスを列挙する
 ///
-/// 使う前にloadGGMLBackendsを1回呼んでおく
+/// 使用する前にloadGGMLBackendsを1回呼んでおく
 ///
-/// - Returns: 見つかったデバイスの一覧 (traitなしビルドでは空)
+/// - Returns: 見つかったデバイスの一覧 (トレイトなしのビルドでは空)
 /// - Note: 7ka-hiira/AzooKeyKanaKanjiConverterのcommit 8b4befcから移植
 public func enumerateGGMLBackendDevices() -> [GGMLBackendDevice] {
     #if Zenzai
@@ -460,7 +464,7 @@ public func enumerateGGMLBackendDevices() -> [GGMLBackendDevice] {
 
 /// 利用可能なGGMLバックエンドを全て読み込む
 ///
-/// - Parameter path: バックエンドを探すディレクトリ (nilの場合は既定の探索を使う)
+/// - Parameter path: バックエンドを探すディレクトリ (nilの場合は既定の探索を使用する)
 /// - Note: 7ka-hiira/AzooKeyKanaKanjiConverterのcommit 8b4befcから移植
 public func loadGGMLBackends(from path: String? = nil) {
     #if Zenzai
@@ -475,10 +479,11 @@ public func loadGGMLBackends(from path: String? = nil) {
 /// CPU推論の一括行列積 (tiled) を有効または無効にする
 ///
 /// 既定は無効
-/// CPUのグラフ計算が走っていない間だけ呼ぶ (計算中の切り替えは未定義)
+///
+/// CPUのグラフ計算が走っていない間のみ呼ぶ (計算中の切り替えは未定義)
 ///
 /// - Parameter enabled: 有効にする場合はtrue
-/// - Returns: 切り替えた場合はtrue (CPUバックエンドが無い、またはtraitなしビルドではfalse)
+/// - Returns: 切り替えた場合はtrue (CPUバックエンドが無い、またはトレイトなしのビルドではfalse)
 /// - Note: [Hazkey Community Patch]
 @discardableResult
 public func setGGMLCPUTiledMatmul(_ enabled: Bool) -> Bool {
@@ -489,15 +494,16 @@ public func setGGMLCPUTiledMatmul(_ enabled: Bool) -> Bool {
     #endif
 }
 
-/// GPU (Vulkan) がスリープしないよう一定間隔で叩く
+/// GPU (Vulkan) のスリープを防ぐため一定間隔でアクセスする
 ///
-/// 対象は1台だけで、別のデバイスを指定すると前の指定を解除する
+/// 対象は1台のみで、別のデバイスを指定すると前の指定を解除する
+///
 /// 環境変数GGML_VK_KEEPALIVEが正の値の場合は、そちらを優先して何も変えない
 ///
 /// - Parameters:
-///   - device: 対象のデバイス名 (例: Vulkan1) 空文字列の場合は無効にする
-///   - seconds: 叩く間隔 (秒) 0の場合は無効にする
-/// - Returns: 設定した場合はtrue (Vulkanバックエンドが無い、環境変数が優先された、負の秒数、traitなしビルドではfalse)
+///   - device: 対象のデバイス名 (例: Vulkan1)、空文字列の場合は無効にする
+///   - seconds: アクセスする間隔 (秒)、0の場合は無効にする
+/// - Returns: 設定した場合はtrue (Vulkanバックエンドが無い、環境変数が優先された、負の秒数、トレイトなしのビルドではfalse)
 /// - Note: [Hazkey Community Patch]
 @discardableResult
 public func setGGMLVulkanKeepalive(device: String, seconds: Int32) -> Bool {
@@ -519,6 +525,8 @@ public func setGGMLVulkanKeepalive(device: String, seconds: Int32) -> Bool {
 ///   - gpuLayers: GPUへオフロードする層数
 ///   - devices: 列挙済みのデバイス一覧
 /// - Returns: 決定したデバイス構成
+///
+/// - Note: [Hazkey Community Patch]
 func resolveDeviceConfig(
     deviceName: String?,
     gpuLayers: Int32,
@@ -541,7 +549,7 @@ func resolveDeviceConfig(
     return ZenzaiDeviceConfig(deviceName: nil, gpuLayers: 0)
 }
 
-/// 利用可能なバックエンドデバイスを調べてデバイス構成を作る
+/// 利用可能なバックエンドデバイスを調べてデバイス構成を作成する
 ///
 /// 内部ではenumerateGGMLBackendDevicesの結果をresolveDeviceConfigに渡す
 ///
@@ -561,6 +569,7 @@ enum ZenzError: LocalizedError {
     case couldNotLoadBackend(path: String)
     case couldNotLoadModel(path: String)
     case couldNotLoadContext
+    // [Hazkey Community Patch]
     case couldNotLoadVocab
 
     var errorDescription: String? {
@@ -573,15 +582,17 @@ enum ZenzError: LocalizedError {
     }
 }
 
-/// llama.cppのバックエンドはプロセス単位で一度だけ初期化する
+/// llama.cppのバックエンドはプロセス単位で一度のみ初期化する
 ///
-/// `llama_backend_free()`は現在MPI用の後始末にしか使われないため、モデルや
+/// llama_backend_free()は現在MPI用の後始末でのみ使用されるため、モデルや
 /// コンテキストより先に解放される可能性があるプロセス終了時の明示解放は行わない
+///
+/// - Note: [Hazkey Community Patch]
 private enum ZenzBackend {
     private static let initialized: Void = {
         // ベンダーの異なるVulkan ICDが共存するマルチGPUのLinux環境でのSIGILLクラッシュを抑える
         // 参照: https://github.com/7ka-Hiira/hazkey/issues/29
-        // VulkanローダーがVkInstanceを作ると全ICDを初期化し、ベンダー混在状態がSwiftランタイムの事前条件失敗
+        // VulkanローダーがVkInstanceを作成すると全ICDを初期化し、ベンダー混在状態がSwiftランタイムの事前条件失敗
         // (ud2によるSIGILL) を起こすため、ggml_backend_load_all実行より前に単一ベンダーのICDへ制限する
         // この失敗はSwiftのdo/catchでは捕捉できない
         Self.pinVulkanICDIfNeeded()
@@ -597,17 +608,17 @@ private enum ZenzBackend {
     ///
     /// 制限はVK_DRIVER_FILESとVK_ICD_FILENAMESの書き出しで行う
     ///
-    /// 複数GPU環境 (NVIDIAのdGPUとAMDやIntelのiGPUの共存など) で両方のICDが入っているとZenzaiやVulkanの初期化中にSIGILLで落ちる問題
-    /// (https://github.com/7ka-Hiira/hazkey/issues/29) への回避策である
+    /// 複数GPU環境 (NVIDIAのdGPUとAMDやIntelのiGPUの共存等) で両方のICDが入っているとZenzaiやVulkanの初期化中にSIGILLで落ちる問題
+    /// (https://github.com/7ka-Hiira/hazkey/issues/29) への回避策
     ///
-    /// 利用者が指定したVK_DRIVER_FILESやVK_ICD_FILENAMES (シェルやsystemd unitや設定ファイルによる指定) は常に尊重し上書きしない
+    /// 利用者が指定したVK_DRIVER_FILESやVK_ICD_FILENAMES (シェルやsystemdのユニットや設定ファイルによる指定) は常に尊重し上書きしない
     ///
-    /// - Note: ICDが2件以上あるときだけ介入し、1件の環境は問題の影響を受けないため触れない
+    /// - Note: ICDが2件以上ある場合のみ介入し、1件の環境は問題の影響を受けないため触れない
     ///
     /// - Note: 選んだベンダーのICDは全て残す
     ///
     /// 同一ベンダーのICD同士は安全に共存でき、1ファイルへ絞ると搭載GPUに対応しないドライバーを選ぶ恐れがある
-    /// (intel_hasvk_icd.x86_64.jsonがintel_icd.x86_64.jsonより先に整列され、HASVKはGen7とGen8にしか対応しないためANV対応のiGPUが見えなくなる)
+    /// (intel_hasvk_icd.x86_64.jsonがintel_icd.x86_64.jsonより先に整列され、HASVKはGen7とGen8のみに対応するためANV対応のiGPUが見えなくなる)
     ///
     /// - Important: あらゆるGGMLバックエンドやVulkan APIの呼び出しより前に呼ぶこと
     private static func pinVulkanICDIfNeeded() {
@@ -637,7 +648,7 @@ private enum ZenzBackend {
             }
         }
 
-        // ICDが複数あるときだけ介入し、1件の環境は問題の影響を受けないため何もしない
+        // ICDが複数ある場合のみ介入し、1件の環境は問題の影響を受けないため何もしない
         guard foundICDs.count > 1 else { return }
 
         let firstVendor = VulkanICDVendor(filename: URL(fileURLWithPath: foundICDs[0]).lastPathComponent)
@@ -651,9 +662,9 @@ private enum ZenzBackend {
 
     /// ICDファイル名をベンダー別にまとめる区分
     ///
-    /// 同一ベンダーのマニフェストだけを一緒に残すための判定に使う
+    /// 同一ベンダーのマニフェストのみを一緒に残すための判定に使用する
     ///
-    /// 不明な名前は自分自身にだけ一致し、未知ドライバーでは従来の1ファイル指定の振る舞いを保つ
+    /// 不明な名前は自分自身にのみ一致し、未知ドライバーでは従来の1ファイル指定の振る舞いを保つ
     private enum VulkanICDVendor: Equatable {
         /// Intel
         case intel
@@ -666,7 +677,7 @@ private enum ZenzBackend {
         /// 未知の名前 (ファイル名ごと区別する)
         case other(String)
 
-        /// ファイル名からベンダー区分を作る
+        /// ファイル名からベンダー区分を作成する
         ///
         /// - Parameter filename: ICDマニフェストのファイル名
         init(filename: String) {
@@ -701,9 +712,9 @@ struct ZenzResolvedConversionCacheKey: Equatable, Hashable {
     var versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode
     var prefixConstraint: Kana2Kanji.PrefixConstraint
     var inferenceLimit: Int
-    /// 評価に使った全文の読み
+    /// 評価に使用した全文の読み
     ///
-    /// カーソルより前の読みが同じでも右側の読みが違う入力で変換結果を共有しないためにキーの一部にする
+    /// カーソルより前の読みが同じでも右側の読みが違う入力では変換結果を共有しないため、キーに含める
     ///
     /// - Note: [Hazkey Community Patch]
     var evaluationConvertTarget: String
@@ -936,16 +947,18 @@ final class ZenzaiMemoizationCache: @unchecked Sendable {
 
 /// 読み取り専用のGGUFモデルを複数の推論コンテキスト間で共有する
 ///
-/// KV cacheなどの可変状態は`ZenzContext`側に残し、モデルの重みとvocabularyだけを
-/// 共有することで、同じモデルを利用するConverterごとの再ロードを避ける
+/// KVキャッシュ等の可変状態はZenzContext側に残し、モデルの重みと語彙のみを
+/// 共有して、同じモデルを利用する変換器ごとの再読み込みを避ける
 ///
 /// アクセスレベルはテスト容易性のためfileprivateからinternalへ緩和している
 ///
 /// (publicではないためモジュール外からは引き続き不可視)
+///
+/// - Note: [Hazkey Community Patch]
 final class SharedZenzModel {
     /// GGUFモデルを読み込み、語彙とアーキテクチャを取り出す
     ///
-    /// バックエンドの初期化はZenzBackendが1回だけ行う
+    /// バックエンドの初期化はZenzBackendが1回のみ行う
     ///
     /// - Parameters:
     ///   - path: モデルファイルのパス
@@ -975,7 +988,7 @@ final class SharedZenzModel {
             throw ZenzError.couldNotLoadModel(path: path)
         }
         // NULL終端のCPU専用デバイス一覧を渡す
-        // n_gpu_layersが0だけではllama.cppがMetalデバイスも列挙し、コンテキスト生成時に初期化してしまう
+        // n_gpu_layersを0にするのみでは、llama.cppがMetalデバイスも列挙し、コンテキスト生成時に初期化する
         var devices = [cpuDevice, nil]
         let loadedModel = devices.withUnsafeMutableBufferPointer { buffer in
             modelParams.devices = buffer.baseAddress
@@ -1008,14 +1021,14 @@ final class SharedZenzModel {
 
     /// GGUFのgeneral.architectureの値
     ///
-    /// jinen (Qwen3) 系はNFKC正規化とBOSなしと条件トークンなしで推論する必要があり、ZenzContextがこの値で方式を判定する
+    /// jinen (Qwen3) 系はNFKC正規化をかけ、BOSと条件トークンを付けずに推論する必要があるため、ZenzContextがこの値で方式を判定する
     ///
     /// 既存zenzはzenzを返すため挙動は変わらない
     ///
     /// - Note: [Hazkey Community Patch]
     let architecture: String
 
-    /// 再帰型モデル (RWKV-7などのNagamochi) かどうか
+    /// 再帰型モデル (RWKV-7等のNagamochi) かどうか
     ///
     /// 再帰型モデルはKVキャッシュの部分削除と複写ができないため、ZenzContextがこの値で推論経路とコンテキストの設定を切り替える
     ///
@@ -1040,8 +1053,8 @@ final class SharedZenzModel {
 }
 
 // [Hazkey Community Patch]
-// LinuxのNSCacheは新しい項目を先に破棄するため単一保持キャッシュを使う
-/// 最後に成功したキーと値だけを1組保持するキャッシュ
+// LinuxのNSCacheは新しい項目を先に破棄するため単一保持キャッシュを使用する
+/// 最後に成功したキーと値を1組のみ保持するキャッシュ
 ///
 /// 排他は呼び出し側のNSLockで行うため、この構造体自体はロックを持たない
 ///
@@ -1065,18 +1078,18 @@ struct ZenzSingleEntryCache<Value: AnyObject> {
         return heldKey.utf8.elementsEqual(key.utf8)
     }
 
-    /// キーに対応する値で処理を実行し、未保持なら構築と使用の両方が成功したときだけ保持を更新する
+    /// キーに対応する値で処理を実行し、未保持なら構築と使用の両方が成功した場合のみ保持を更新する
     ///
-    /// 同じキーをすでに保持している場合はその値を使い、処理が失敗しても保持を変えない
+    /// 同じキーをすでに保持している場合はその値を使用し、処理が失敗しても保持を変えない
     ///
     /// 新規構築や使用が失敗した場合は既存の保持を残し、新しい値は登録しない
     ///
     /// - Parameters:
     ///   - key: 取得または登録する項目のキー
-    ///   - load: キーが未保持のときに値を構築する処理
-    ///   - use: 値を使って結果を作る処理
-    /// - Returns: useが返した結果
-    /// - Throws: loadまたはuseが投げたエラー
+    ///   - load: キーが未保持の場合に値を構築する処理
+    ///   - use: 値を使用して結果を作成する処理
+    /// - Returns: 値を使用する処理が返した結果
+    /// - Throws: 値の構築または使用の処理が投げたエラー
     mutating func value<Result>(
         forKey key: String,
         load: () throws -> Value,
@@ -1121,16 +1134,16 @@ struct ZenzSingleEntryCache<Value: AnyObject> {
 }
 
 // [Hazkey Community Patch]
-// LinuxのNSCacheは新しい項目を先に破棄するためZenzSingleEntryCacheを使う
+// LinuxのNSCacheは新しい項目を先に破棄するためZenzSingleEntryCacheを使用する
 /// 同時に強参照するモデルを1個に制限する、プロセス共通のモデルキャッシュ
 ///
-/// 新しいモデルで処理に成功したときだけ保持中のモデルを置き換え、旧モデルへの参照を手放す
+/// 新しいモデルで処理に成功した場合のみ保持中のモデルを置き換え、旧モデルへの参照を手放す
 ///
 /// 固定の単一保持でありメモリ圧による自動破棄は行わないが、呼び出し側のZenzContextも使用中は強参照する
 ///
-/// キャッシュキーはpathとdeviceConfigの両方から構成する
+/// キャッシュキーはモデルのパスとデバイス構成の両方から構成する
 ///
-/// pathだけをキーにすると同じモデルファイルを異なるデバイス構成で読み込もうとした際に先に読み込まれた構成のモデルが誤って再利用されてしまう
+/// パスのみをキーにすると、同じモデルファイルを異なるデバイス構成で読み込む際に、先に読み込んだ構成のモデルが誤って再利用される
 ///
 /// アクセスレベルはテスト容易性のためfileprivateからinternalへ緩和している
 ///
@@ -1142,23 +1155,23 @@ final class SharedZenzModelCache: @unchecked Sendable {
 
     /// テスト用の注入点
     ///
-    /// 本番コードは常にSharedZenzModel.initを既定値として使い、実際のllama.cppモデル読み込みを行う
+    /// 本番コードは常に既定値のSharedZenzModel.initを使用し、実際のllama.cppモデル読み込みを行う
     ///
-    /// @testable importしたテストだけが実モデルやGPUなしでdeviceConfigの伝播や重複防止を検証するために上書きしてよく、使い終わったら必ず既定値へ戻す
+    /// 上書きしてよいのは、実モデルやGPUなしでデバイス構成の伝播や重複防止を検証する@testable importしたテストのみで、使用後は必ず既定値へ戻す
     nonisolated(unsafe) static var modelConstructor: (String, ZenzaiDeviceConfig) throws -> SharedZenzModel = SharedZenzModel.init
 
-    /// 要求されたパスとデバイス構成に対応する共有モデルを使って処理を実行する
+    /// 要求されたパスとデバイス構成に対応する共有モデルを使用して処理を実行する
     ///
-    /// キャッシュにあれば再利用し、なければmodelConstructorで構築してbodyが成功したときだけ保持を更新する
+    /// キャッシュにあれば再利用し、なければモデルを構築して、渡された処理が成功した場合のみ保持を更新する
     ///
-    /// modelConstructorとbodyはロック内で同期実行するため、どちらの共有キャッシュにも再入してはならない
+    /// モデルの構築と渡された処理はロック内で同期実行するため、どちらの共有キャッシュにも再入してはならない
     ///
     /// - Parameters:
     ///   - path: モデルファイルのパス
     ///   - deviceConfig: GGMLバックエンドデバイスの構成
-    ///   - body: 取得した共有モデルを使って実行する処理
-    /// - Returns: bodyが返した結果
-    /// - Throws: モデルの読み込みまたはbodyの処理に失敗した場合
+    ///   - body: 取得した共有モデルを使用して実行する処理
+    /// - Returns: 渡された処理が返した結果
+    /// - Throws: モデルの読み込みまたは渡された処理に失敗した場合
     func withModel<Result>(
         path: String,
         deviceConfig: ZenzaiDeviceConfig,
@@ -1174,7 +1187,7 @@ final class SharedZenzModelCache: @unchecked Sendable {
         }
     }
 
-    /// モデルのパスとデバイス構成からキャッシュキーを作る
+    /// モデルのパスとデバイス構成からキャッシュキーを作成する
     ///
     /// 同じモデルでもデバイス構成が違えば別のモデルを保持するために両方をキーに含める
     ///
@@ -1193,6 +1206,8 @@ final class SharedZenzModelCache: @unchecked Sendable {
 final class ZenzContext {
     #if Zenzai || ZenzaiCPU
     /// CPU用ggmlスレッドプールの共有状態
+    ///
+    /// - Note: [Hazkey Community Patch]
     private struct CPUThreadPoolState: Sendable {
         /// 共有スレッドプールのアドレス (未作成時はnil)
         var threadPoolAddress: UInt?
@@ -1202,15 +1217,15 @@ final class ZenzContext {
         var leaseCount = 0
     }
 
-    /// CPU用ggmlスレッドプールを1個だけ共有する保管庫
+    /// CPU用ggmlスレッドプールを1個のみ共有する保管庫
     ///
-    /// スレッド数が一致する要求には同じプールを貸し出し、使い終わった全コンテキストが返却したら破棄する
+    /// スレッド数が一致する要求には同じプールを貸し出し、使用を終えた全コンテキストが返却した時点で破棄する
     private final class CPUThreadPoolStore: Sendable {
         private let state = Mutex(CPUThreadPoolState())
 
         /// 共有スレッドプールを貸し出す
         ///
-        /// スレッド数が一致すれば既存プールの貸し出し数を増やし、未作成なら作ってから貸し出す
+        /// スレッド数が一致すれば既存プールの貸し出し数を増やし、未作成なら作成してから貸し出す
         ///
         /// - Parameter threadCount: 要求するスレッド数
         /// - Returns: 貸し出すスレッドプール (作成失敗時はnil)
@@ -1270,12 +1285,14 @@ final class ZenzContext {
     private var batch: llama_batch
     private var prevInputBySeq: [llama_seq_id: [llama_token]] = [:]
     /// [Hazkey Community Patch]
-    /// A7: 直前のリッチ評価のロジット行 (評価用シーケンスのみ)
+    /// 直前の候補一覧用の評価のロジット行 (評価用シーケンスのみ)
     private let richLogitsRows: RichLogitsRowStore
     // [Hazkey Community Patch]
-    // tokenToPiece(token:) の復号結果 (トークンIDで添字付け、未復号はnil)
+    // tokenToPiece(token:)の復号結果 (トークンIDで添字付け、未復号はnil)
     private var pieceCache: [[CChar]?] = []
     /// このコンテキストのデバイス構成 (再生成時に再利用する)
+    ///
+    /// - Note: [Hazkey Community Patch]
     private var currentDeviceConfig: ZenzaiDeviceConfig
     /// 借りている共有CPUスレッドプール (GPU構成時はnil)
     private let cpuThreadPool: OpaquePointer?
@@ -1290,7 +1307,7 @@ final class ZenzContext {
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの訂正履歴 (Linux)
     private let historySeqId: llama_seq_id = 2
-    /// 訂正履歴の状態を作る作業用のシーケンス (再帰型モデルのみ)
+    /// 訂正履歴の状態を作成する作業用のシーケンス (再帰型モデルのみ)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの訂正履歴 (Linux)
@@ -1307,20 +1324,20 @@ final class ZenzContext {
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
     private let stablePrefixSeqId: llama_seq_id = 4
-    /// 固定接頭辞のシーケンスへ読ませたトークン列と、その時に使っていた訂正履歴のID
+    /// 固定接頭辞のシーケンスへ読ませたトークン列と、その時に使用していた訂正履歴のID
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
     private var stablePrefix: (tokens: [llama_token], historyID: UUID?)?
-    /// 固定接頭辞のチェックポイントを使う最小のトークン数
+    /// 固定接頭辞のチェックポイントを使用する最小のトークン数
     ///
-    /// 短い接頭辞は作り直しの費用が削減分を上回るため使わない
+    /// 短い接頭辞は再作成の費用が削減分を上回るため使用しない
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
     static let minimumStablePrefixTokens = 16
 
-    /// 共有モデルと構築済みコンテキストからZenzContextを作る
+    /// 共有モデルと構築済みコンテキストからZenzContextを作成する
     ///
     /// - Parameters:
     ///   - sharedModel: 共有GGUFモデル
@@ -1328,6 +1345,8 @@ final class ZenzContext {
     ///   - deviceConfig: このコンテキストのデバイス構成
     ///   - cpuThreadPool: 借りている共有CPUスレッドプール
     ///   - cpuThreadPoolThreadCount: 借りている共有CPUスレッドプールのスレッド数
+    ///
+    /// - Note: [Hazkey Community Patch]
     private init(
         sharedModel: SharedZenzModel,
         context: OpaquePointer,
@@ -1351,12 +1370,14 @@ final class ZenzContext {
         Self.releaseCPUThreadPool(self.cpuThreadPool)
     }
 
-    /// CPU構成のときだけ共有CPUスレッドプールを借りる
+    /// CPU構成の場合のみ共有CPUスレッドプールを借りる
     ///
     /// - Parameters:
     ///   - deviceConfig: このコンテキストのデバイス構成
     ///   - threadCount: 要求するスレッド数
-    /// - Returns: 借りたスレッドプール (GPU構成時とtraitなしビルド時はnil)
+    /// - Returns: 借りたスレッドプール (GPU構成時とトレイトなしのビルド時はnil)
+    ///
+    /// - Note: [Hazkey Community Patch]
     private static func acquireCPUThreadPool(
         deviceConfig: ZenzaiDeviceConfig,
         threadCount: Int32
@@ -1373,7 +1394,7 @@ final class ZenzContext {
 
     /// 借りた共有CPUスレッドプールをコンテキストへ結び付ける
     ///
-    /// プールとコンテキストのスレッド数が一致するときだけ結び付ける
+    /// プールとコンテキストのスレッド数が一致する場合のみ結び付ける
     ///
     /// - Parameters:
     ///   - threadPool: 借りたスレッドプール
@@ -1420,18 +1441,20 @@ final class ZenzContext {
         #endif
     }
 
-    /// デバイス構成に合わせたllama.cppコンテキスト設定を作る
+    /// デバイス構成に合わせたllama.cppコンテキスト設定を作成する
     ///
-    /// GPU層数が0より大きいときだけKQVのオフロードを有効にする
+    /// GPU層数が0より大きい場合のみKQVのオフロードを有効にする
     ///
-    /// GPUで推論するときは、CPUのスレッド数を1にする
+    /// GPUで推論する場合は、CPUのスレッド数を1にする
     ///
-    /// 再帰型モデルはフラッシュアテンションを使わず、5本のシーケンスを確保する
+    /// 再帰型モデルはフラッシュアテンションを使用せず、5本のシーケンスを確保する
     ///
     /// - Parameters:
     ///   - deviceConfig: このコンテキストのデバイス構成
     ///   - recurrent: 再帰型モデル (Nagamochi) のコンテキストかどうか
     /// - Returns: コンテキスト設定
+    ///
+    /// - Note: [Hazkey Community Patch]
     private static func ctx_params(deviceConfig: ZenzaiDeviceConfig, recurrent: Bool = false) -> llama_context_params {
         var n_threads = self.inferenceThreadCount
         #if Zenzai
@@ -1473,7 +1496,7 @@ final class ZenzContext {
     /// OSへ応答性の余地を残しつつ、llama.cppの小規模モデルで過剰並列にならない
     /// よう8スレッドを上限とする。
     // [Hazkey Community Patch]
-    // HAZKEY_ZENZAI_CPU_THREADS設定時はそのスレッド数を使い、未設定や不正な値は従来の自動決定を変えずに使う
+    // HAZKEY_ZENZAI_CPU_THREADS設定時はそのスレッド数を使用し、未設定や不正な値の場合は従来の自動決定をそのまま使用する
     private static let cpuThreadCountOverride: Int? = {
         guard let raw = ProcessInfo.processInfo.environment["HAZKEY_ZENZAI_CPU_THREADS"],
               let value = Int(raw), value >= 1, value <= 8 else {
@@ -1595,7 +1618,7 @@ final class ZenzContext {
         #endif
     }
 
-    /// llama_memory_seq_* の呼び出しを計る
+    /// llama_memory_seq_*の呼び出しを計る
     ///
     /// 計測無効時は時計を読まずにそのまま実行する
     ///
@@ -1636,29 +1659,31 @@ final class ZenzContext {
         return result
     }
 
-    /// 共有モデルから新しい推論コンテキストを作る
+    /// 共有モデルから新しい推論コンテキストを作成する
     ///
-    /// CPU構成のときは共有CPUスレッドプールを借りて結び付ける
+    /// CPU構成の場合は共有CPUスレッドプールを借りて結び付ける
     ///
     /// - Parameters:
     ///   - path: モデルファイルのパス
     ///   - deviceConfig: GGMLバックエンドデバイスの構成 (省略時はCPU構成)
     /// - Returns: 新しい推論コンテキスト
     /// - Throws: モデルやコンテキストの読み込みに失敗した場合
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func createContext(
         path: String,
         deviceConfig: ZenzaiDeviceConfig = ZenzaiDeviceConfig()
     ) throws -> ZenzContext {
         // [Hazkey Community Patch]
         // コンテキストの構築が成功してから共有モデルを保持する
-        // 共有CPUスレッドプールは取得できた場合だけ結び付け、取得できなくても構築は成功とする
+        // 共有CPUスレッドプールは取得できた場合のみ結び付け、取得できなくても構築は成功とする
         try SharedZenzModelCache.shared.withModel(
             path: path,
             deviceConfig: deviceConfig
         ) { sharedModel in
             var params = ctx_params(deviceConfig: deviceConfig, recurrent: sharedModel.isRecurrent)
             #if ZenzaiCPU
-            // CPU専用: KV / KQV等のGPUオフロードを完全に無効化
+            // CPU専用: KV/KQV等のGPUオフロードを完全に無効化
             params.offload_kqv = false
             #endif
             let context = llama_init_from_model(sharedModel.model, params)
@@ -1716,14 +1741,16 @@ final class ZenzContext {
         self.prevInputBySeq = [:]
         self.richLogitsRows.release()
         // [Hazkey Community Patch]
-        // 作り直したコンテキストには訂正履歴と固定接頭辞の状態が無い
+        // 再作成したコンテキストには訂正履歴と固定接頭辞の状態が無い
         self.history = nil
         self.stablePrefix = nil
     }
 
     /// 再帰型モデルの状態を続きから読ませられる接頭辞の長さを決める
     ///
-    /// 再帰型モデル (RWKV-7) の状態はKVキャッシュと違って途中の位置まで巻き戻せないため、直前の入力が今回の入力の真の接頭辞で、かつロジットを計算する開始位置より前で終わるときだけ続きから読ませる
+    /// 再帰型モデル (RWKV-7) の状態は、KVキャッシュと違って途中の位置まで巻き戻せない
+    ///
+    /// そのため、直前の入力が今回の入力の真の接頭辞で、かつロジットの計算開始位置より前で終わる場合のみ続きから読ませる
     ///
     /// それ以外は0を返し、呼び出し側はシーケンスを全て消してから先頭から読ませる
     ///
@@ -1731,7 +1758,7 @@ final class ZenzContext {
     ///   - previous: このシーケンスへ直前に読ませたトークン列 (状態の内容と一致していること)
     ///   - current: 今回読ませるトークン列
     ///   - logitsStart: 今回ロジットを計算する開始位置
-    /// - Returns: 続きから読ませるときは直前の入力の長さ、先頭から読ませ直すときは0
+    /// - Returns: 続きから読ませる場合は直前の入力の長さ、先頭から読ませ直す場合は0
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochi (RWKV-7) のLinux推論経路
@@ -1747,23 +1774,23 @@ final class ZenzContext {
 
     /// 再帰型モデルでロジットを計算する
     ///
-    /// 続きから読ませられないときはシーケンスを全て消して先頭から読ませる
+    /// 続きから読ませられない場合はシーケンスを全て消して先頭から読ませる
     ///
     /// 評価用シーケンスは、訂正履歴を選んでいればその状態を複写してから続きの位置で読ませる
     ///
-    /// 評価用シーケンスで固定接頭辞の長さが渡されたときは、固定接頭辞のシーケンスの状態を複写して残りだけを読ませる
+    /// 評価用シーケンスで固定接頭辞の長さが渡された場合は、固定接頭辞のシーケンスの状態を複写して残りのみを読ませる
     ///
-    /// リッチ評価のロジット行の使い回しとシーケンス間の複写は行わない
+    /// 候補一覧用の評価のロジット行の再利用とシーケンス間の複写は行わない
     ///
-    /// 読ませるのに失敗したときはシーケンスを全て消し、直前の入力の記録も捨てる (途中まで進んだ状態を再利用しないため)
+    /// 読ませるのに失敗した場合はシーケンスを全て消し、直前の入力の記録も捨てる (途中まで進んだ状態を再利用しないため)
     ///
     /// - Parameters:
     ///   - tokens: 読ませるトークン列
     ///   - logitsStart: ロジットを計算する開始位置
-    ///   - seqId: 使うシーケンス
-    ///   - isRichEvaluation: リッチ評価かどうか (推論回数の内訳に使う)
-    ///   - stablePrefixCount: 打鍵の間で変わらない接頭辞のトークン数 (使わないときはnil)
-    /// - Returns: 位置logitsStartの行を先頭とするロジット (失敗時はnil)
+    ///   - seqId: 使用するシーケンス
+    ///   - isRichEvaluation: 候補一覧用の評価かどうか (推論回数の内訳に使用する)
+    ///   - stablePrefixCount: 打鍵の間で変わらない接頭辞のトークン数 (使用しない場合はnil)
+    /// - Returns: ロジットの開始位置の行を先頭とするロジット (失敗時はnil)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochi (RWKV-7) のLinux推論経路
@@ -1792,7 +1819,7 @@ final class ZenzContext {
             logitsStart: logitsStart
         )
         // [Hazkey Community Patch]
-        // 状態を作らずに再利用できたトークン数 (固定接頭辞を作り直したときは0)
+        // 状態を作成せずに再利用できたトークン数 (固定接頭辞を再作成した場合は0)
         var reusedCount = prefixCount
         if prefixCount == 0 {
             self.prevInputBySeq[seqId] = nil
@@ -1853,13 +1880,13 @@ final class ZenzContext {
 
     /// 固定接頭辞のシーケンスに指定のトークン列の状態を用意する
     ///
-    /// 同じトークン列と訂正履歴で作った状態があればそのまま使い、無ければ訂正履歴の続きから読ませて作り直す
+    /// 同じトークン列と訂正履歴で作成した状態があればそのまま使用し、無ければ訂正履歴の続きから読ませて再作成する
     ///
     /// - Parameters:
     ///   - prefix: 固定接頭辞のトークン列
-    ///   - historyLength: 訂正履歴の長さ (使わないときは0)
-    ///   - isRichEvaluation: リッチ評価かどうか (推論回数の内訳に使う)
-    /// - Returns: 既存の状態を使ったときはtrue、作り直したときはfalse、失敗時はnil
+    ///   - historyLength: 訂正履歴の長さ (使用しない場合は0)
+    ///   - isRichEvaluation: 候補一覧用の評価かどうか (推論回数の内訳に使用する)
+    /// - Returns: 既存の状態を使用した場合はtrue、再作成した場合はfalse、失敗時はnil
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
@@ -1897,7 +1924,7 @@ final class ZenzContext {
         return false
     }
 
-    /// 訂正を読ませた再帰型モデルの状態を作る
+    /// 訂正を読ませた再帰型モデルの状態を作成する
     ///
     /// 同じ訂正の直前の状態があればその続きから、無ければ先頭から訂正の記録を読ませ、作業用シーケンスの状態を書き出す
     ///
@@ -1949,16 +1976,16 @@ final class ZenzContext {
         return (state, start + tokens.count)
     }
 
-    /// 変換に使う訂正履歴の状態を履歴用シーケンスへ読み込む
+    /// 変換に使用する訂正履歴の状態を履歴用シーケンスへ読み込む
     ///
     /// 選んだ記録が読み込み済みなら何もしない
     ///
-    /// 切り替えるときは評価用シーケンスも消し、次の推論で新しい状態から読ませ直す
+    /// 切り替える場合は評価用シーケンスも消し、次の推論で新しい状態から読ませ直す
     ///
     /// - Parameters:
-    ///   - entry: 使う記録 (nilなら訂正履歴を使わない)
+    ///   - entry: 使用する記録 (nilなら訂正履歴を使用しない)
     ///   - store: 記録の状態を読む訂正履歴
-    /// - Returns: 読み込んだ記録のID (使わないときと失敗時はnil)
+    /// - Returns: 読み込んだ記録のID (使用しない場合と失敗時はnil)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   上流のNeuralRuntime経路をllama.cppの直接呼び出しへ移植
@@ -1981,7 +2008,7 @@ final class ZenzContext {
         self.history = nil
         self.prevInputBySeq[self.evalSeqId] = nil
         // [Hazkey Community Patch]
-        // 古い訂正履歴から作った固定接頭辞の状態を捨てる
+        // 古い訂正履歴から作成した固定接頭辞の状態を捨てる
         self.stablePrefix = nil
         _ = self.clearSequence(self.stablePrefixSeqId)
         guard self.clearSequence(self.evalSeqId) else {
@@ -2019,7 +2046,7 @@ final class ZenzContext {
 
     /// 再帰型モデルの全シーケンスと関連する記録を消す
     ///
-    /// シーケンスを消せなかったときの後始末に使う
+    /// シーケンスを消せなかった場合の後始末に使用する
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの訂正履歴 (Linux)
@@ -2047,7 +2074,7 @@ final class ZenzContext {
 
     /// トークン列を指定した位置からシーケンスへ読ませる
     ///
-    /// ロジットは使わないため最後のトークンだけで計算する
+    /// ロジットは使用しないため最後のトークンのみで計算する
     ///
     /// - Parameters:
     ///   - tokens: 読ませるトークン列 (バッチの大きさ以下)
@@ -2069,7 +2096,7 @@ final class ZenzContext {
     /// シーケンスの状態を書き出す
     ///
     /// - Parameter seqId: 書き出すシーケンス
-    /// - Returns: 状態のバイト列 (空・上限超え・書き出し失敗のときはnil)
+    /// - Returns: 状態のバイト列 (空・上限超え・書き出し失敗の場合はnil)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの訂正履歴 (Linux)
@@ -2085,7 +2112,7 @@ final class ZenzContext {
 
     /// 書き出した状態をシーケンスへ読み込む
     ///
-    /// llama.cppの状態形式が変わって読めないときは0が返るため、読み込んだバイト数で成否を判定する
+    /// llama.cppの状態形式が変わって読めない場合は0が返るため、読み込んだバイト数で成否を判定する
     ///
     /// - Parameters:
     ///   - state: 書き出した状態
@@ -2102,26 +2129,26 @@ final class ZenzContext {
         return read == state.count
     }
 
-    /// リッチ評価で前回計算したロジット行を使い回す計画
+    /// 候補一覧用の評価で前回計算したロジット行を再利用する計画
     ///
     /// - Note: [Hazkey Community Patch]
-    ///   A7
     struct RichLogitsReusePlan: Equatable {
         /// この位置からモデルに読ませる (これより前はKVキャッシュに残す)
         var feedStart: Int
     }
 
-    /// リッチ評価で、前回の評価のロジット行を使い回せる範囲を決める
+    /// 候補一覧用の評価で、前回の評価のロジット行を再利用できる範囲を決める
     ///
-    /// 位置`p`のロジット行は`tokens[0...p]`だけで決まるため、トークン列が実際に一致した長さまでは前回の行をそのまま使える
-    /// 前回の行は`previousLogitsStart`以降の位置にしかないため、今回の開始位置がそれより前なら使い回さない
+    /// 位置pのロジット行は先頭から位置pまでのトークンのみで決まるため、トークン列が実際に一致した長さまでは前回の行をそのまま使用できる
+    ///
+    /// 前回の行は前回のロジットの開始位置以降にしかないため、今回の開始位置がそれより前なら再利用しない
     ///
     /// - Parameters:
     ///   - previousTokens: 前回の評価で読ませたトークン列 (KVキャッシュの内容と一致していること)
     ///   - previousLogitsStart: 前回の評価でロジットを計算した開始位置
     ///   - tokens: 今回読ませるトークン列
     ///   - logitsStart: 今回ロジットが必要な開始位置
-    /// - Returns: 使い回せる行が1つもないときはnil
+    /// - Returns: 再利用できる行が1つもない場合はnil
     static func richLogitsReusePlan(
         previousTokens: [llama_token],
         previousLogitsStart: Int,
@@ -2138,10 +2165,11 @@ final class ZenzContext {
         return RichLogitsReusePlan(feedStart: matched)
     }
 
-    /// リッチ評価のロジット行を使い回す機能が有効か
+    /// 候補一覧用の評価のロジット行を再利用する機能が有効か
     ///
-    /// `HAZKEY_ZENZAI_RICH_LOGITS_REUSE=0`で無効になる (使い回した場合としない場合で結果が同じことの確認用)
-    /// テストがプロセス内で切り替えられるよう、評価のたびに読む
+    /// HAZKEY_ZENZAI_RICH_LOGITS_REUSE=0で無効になる (再利用した場合としない場合で結果が同じことの確認用)
+    ///
+    /// テストがプロセス内で切り替えるため、評価のたびに読む
     private static var richLogitsReuseEnabled: Bool {
         guard let value = getenv("HAZKEY_ZENZAI_RICH_LOGITS_REUSE") else {
             return true
@@ -2173,7 +2201,7 @@ final class ZenzContext {
         }
         // [Hazkey Community Patch]
         // バッチとKVキャッシュに収まらない入力は、領域外へ書き込む前に拒否する
-        // (バッチはn_len件分しか確保していない)
+        // (バッチは上限のトークン数分しか確保していない)
         guard tokens.count <= Int(n_len), tokens.count <= Int(llama_n_ctx(context)) else {
             debug("error: \(tokens.count) tokens exceed the batch or the KV cache size")
             return nil
@@ -2190,10 +2218,10 @@ final class ZenzContext {
             )
         }
         // [Hazkey Community Patch]
-        // A7: リッチ評価のロジット行は、評価用シーケンスの直前の推論がリッチ評価だったときだけ使い回す
-        // 評価用シーケンスの推論はKVキャッシュと直前の入力を書き換えるため、使い回しの記録を先に捨てる
+        // 候補一覧用の評価のロジット行は、評価用シーケンスの直前の推論が候補一覧用の評価だった場合のみ再利用する
+        // 評価用シーケンスの推論はKVキャッシュと直前の入力を書き換えるため、再利用の記録を先に捨てる
         // (入力予測用シーケンスの推論は評価用シーケンスを書き換えないため、記録を残す)
-        // リッチ評価でない推論と、使い回しを無効にした場合は、行を保持せず領域も解放する
+        // 候補一覧用の評価でない推論と、再利用を無効にした場合は、行を保持せず領域も解放する
         let currentPrevInput = self.prevInputBySeq[seqId] ?? []
         let richLogits = self.richLogitsRows.beginInference(
             isEvaluationSequence: seqId == evalSeqId,
@@ -2207,8 +2235,9 @@ final class ZenzContext {
 
         var effectivePrevInput = currentPrevInput
 
-        // もう一方のシーケンスの方が長い接頭辞一致を持つときはKVキャッシュを写して再利用する
-        // (ロジット行を使い回すときは、自分のシーケンスがロジットの開始位置より先まで一致しているため写さない)
+        // [Hazkey Community Patch]
+        // もう一方のシーケンスの方が長い接頭辞一致を持つ場合はKVキャッシュを写して再利用する
+        // (ロジット行を再利用する場合は、自分のシーケンスがロジットの開始位置より先まで一致しているため写さない)
         let otherSeqId: llama_seq_id? = if seqId == evalSeqId {
             inputPredictionSeqId
         } else if seqId == inputPredictionSeqId {
@@ -2246,7 +2275,8 @@ final class ZenzContext {
         for i in tokens.indices.dropFirst(prefixCacheCount) {
             llama_batch_add(&self.batch, tokens[i], Int32(i), [seqId], logits: logits_start_index <= i)
         }
-        // 評価 (全ての位置で前回のロジット行を使い回すときはモデルを実行しない)
+        // [Hazkey Community Patch]
+        // 評価 (全ての位置で前回のロジット行を再利用する場合はモデルを実行しない)
         if self.batch.n_tokens > 0, llama_decode(context, self.batch) != 0 {
             debug("llama_decode() failed")
             // [Hazkey Community Patch]
@@ -2281,8 +2311,8 @@ final class ZenzContext {
             return llama_get_logits(context)
         }
         // [Hazkey Community Patch]
-        // A7: リッチ評価のロジット行を自前の領域へ集め、次のリッチ評価で使い回す
-        // 行の並びはllama_get_logitsと同じ (位置logits_start_indexの行が先頭) で、呼び出し側の添字計算は変わらない
+        // 候補一覧用の評価のロジット行を自前の領域へ集め、次の候補一覧用の評価で再利用する
+        // 行の並びはllama_get_logitsと同じ (ロジットの開始位置の行が先頭) で、呼び出し側の添字計算は変わらない
         let freshStart = max(prefixCacheCount, logits_start_index)
         let reusedRows: RichLogitsRowStore.ReusedRows? = richLogits.previousLogitsStart.map {
             .init(previousLogitsStart: $0, rowCount: freshStart - logits_start_index)
@@ -2304,7 +2334,7 @@ final class ZenzContext {
         return self.preprocessText(text: text)
     }
 
-    /// 読み込んだモデルが再帰型 (RWKV-7などのNagamochi) かどうか
+    /// 読み込んだモデルが再帰型 (RWKV-7等のNagamochi) かどうか
     ///
     /// - Note: [Hazkey Community Patch]
     var isRecurrent: Bool {
@@ -2313,9 +2343,9 @@ final class ZenzContext {
 
     /// モデルがjinen (Qwen3) 系かどうか
     ///
-    /// GGUFのgeneral.architectureがqwen3のときにtrueになる
+    /// GGUFのgeneral.architectureがqwen3の場合にtrueになる
     ///
-    /// jinen-v2系はNFKC前提とBOSなしと条件トークンなしで学習されているためzenzとは異なる前処理と符号化を使う
+    /// jinen-v2系はNFKC前提、BOSなし、条件トークンなしで学習されているため、zenzとは異なる前処理と符号化を使用する
     ///
     /// - Note: [Hazkey Community Patch]
     var isJinenModel: Bool {
@@ -2338,7 +2368,7 @@ final class ZenzContext {
 
     func encode(_ text: String, addBOS: Bool, addEOS: Bool = false) -> [llama_token] {
         // [Hazkey Community Patch]
-        // zenzは従来の前処理のまま符号化し、jinenはnormalizeForModelのNFKC正規化で符号化する
+        // zenzは従来の前処理のまま符号化し、jinenはNFKC正規化をかけて符号化する
         self.tokenize(text: self.normalizeForModel(text), add_bos: addBOS, add_eos: addEOS)
     }
 
@@ -2360,9 +2390,11 @@ final class ZenzContext {
     /// - Parameters:
     ///   - tokens: 読ませるトークン列
     ///   - startOffset: ロジットを計算する開始位置
-    ///   - isRichEvaluation: リッチ評価かどうか
-    ///   - stablePrefixCount: 打鍵の間で変わらない接頭辞のトークン数 (再帰型モデルのみ使う)
-    /// - Returns: 位置startOffsetの行を先頭とするロジット (失敗時はnil)
+    ///   - isRichEvaluation: 候補一覧用の評価かどうか
+    ///   - stablePrefixCount: 打鍵の間で変わらない接頭辞のトークン数 (再帰型モデルのみ使用する)
+    /// - Returns: ロジットの開始位置の行を先頭とするロジット (失敗時はnil)
+    ///
+    /// - Note: [Hazkey Community Patch]
     func evaluationLogits(
         tokens: [llama_token],
         startOffset: Int,
@@ -2380,13 +2412,13 @@ final class ZenzContext {
 
     /// 評価用プロンプトのうち打鍵の間で変わらない接頭辞のトークン数を返す
     ///
-    /// 接頭辞だけを符号化したトークン列がプロンプト全体のトークン列の先頭と一致するときだけ返す
+    /// 接頭辞のみを符号化したトークン列がプロンプト全体のトークン列の先頭と一致する場合のみ返す
     ///
     /// - Parameters:
     ///   - prompt: 評価用プロンプト
     ///   - promptTokens: プロンプト全体のトークン列
     ///   - memoizationCache: 符号化結果のキャッシュ
-    /// - Returns: 接頭辞のトークン数 (再帰型モデル以外・短すぎる・一致しないときはnil)
+    /// - Returns: 接頭辞のトークン数 (再帰型モデル以外・短すぎる・一致しない場合はnil)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
@@ -2411,6 +2443,7 @@ final class ZenzContext {
         self.getLogits(tokens: tokens, logits_start_index: startOffset, seqId: inputPredictionSeqId)
     }
 
+    /// - Note: [Hazkey Community Patch]
     var vocabSize: Int {
         Int(llama_vocab_n_tokens(self.sharedModel.vocab))
     }
@@ -2425,6 +2458,7 @@ final class ZenzContext {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
+    /// - Note: [Hazkey Community Patch]
     private func llama_batch_add(_ batch: inout llama_batch, _ id: llama_token, _ pos: llama_pos, _ seq_ids: [llama_seq_id], logits: Bool) {
         batch.token   [Int(batch.n_tokens)] = id
         batch.pos     [Int(batch.n_tokens)] = pos
@@ -2442,9 +2476,9 @@ final class ZenzContext {
         text.replacingOccurrences(of: " ", with: "\u{3000}").replacingOccurrences(of: "\n", with: "")
     }
     // [Hazkey Community Patch]
-    /// バッファ不足時に必要サイズで1回だけ再確保しながらトークン化を実行する
+    /// バッファ不足時に必要サイズで1回のみ再確保しながらトークン化を実行する
     ///
-    /// JinenのSentencePieceトークナイザでは半角空白が3トークンへ展開されるなどUTF-8バイト数を超える場合がある
+    /// JinenのSentencePieceトークナイザでは半角空白が3トークンへ展開される等、トークン数がUTF-8バイト数を超える場合がある
     ///
     /// 初回の呼び出しで負の必要トークン数が返った場合は上限の範囲内で再確保して再実行し、失敗時はnilを返す
     ///
@@ -2519,7 +2553,7 @@ final class ZenzContext {
         let utf8Count = text.utf8.count
         var swiftTokens: [llama_token]
         // [Hazkey Community Patch]
-        // バッファ不足時は必要サイズで再確保し、失敗時もadd_bosがfalseならBOSを混入させない
+        // バッファ不足時は必要サイズで再確保し、BOSを付けない指定では失敗時もBOSを混入させない
         if let tokenized = Self.tokenizeWithRetry(
             utf8Count: utf8Count,
             addBOS: add_bos,
@@ -2543,9 +2577,9 @@ final class ZenzContext {
     /// - note: The result does not contain null-terminator
     func tokenToPiece(token: llama_token) -> [CChar] {
         // [Hazkey Community Patch]
-        // 語彙はsharedModel (let) に固定されるため、復号結果を
-        // このインスタンスの寿命の間だけ保持する
-        // 空のpiece (制御トークン) も保持する
+        // 語彙は差し替わらない共有モデルに固定されるため、復号結果を
+        // このインスタンスの寿命の間のみ保持する
+        // 空のトークン文字列 (制御トークン) も保持する
         let index = Int(token)
         if self.pieceCache.isEmpty {
             self.pieceCache = Array(repeating: nil, count: self.vocabSize)
@@ -2585,19 +2619,19 @@ final class ZenzContext {
     }
 }
 
-/// リッチ評価のロジット行を、次のリッチ評価で使い回すために保持する
+/// 候補一覧用の評価のロジット行を、次の候補一覧用の評価で再利用するために保持する
 ///
-/// 行は位置`record.logitsStart`の行を先頭に、`rowWidth`個ずつ並ぶ (`llama_get_logits`と同じ並び)
+/// 行は記録したロジットの開始位置の行を先頭に、1行あたりの値の数ずつ並ぶ (llama_get_logitsと同じ並び)
+///
 /// llama.cppに依存しないため、単体で検証できる
 ///
 /// - Note: [Hazkey Community Patch]
-///   A7
 final class RichLogitsRowStore {
-    /// 前回の行から使い回す範囲
+    /// 前回の行から再利用する範囲
     struct ReusedRows: Equatable {
         /// 前回の行の先頭の位置
         var previousLogitsStart: Int
-        /// 使い回す行の数 (今回の開始位置から数える)
+        /// 再利用する行の数 (今回の開始位置から数える)
         var rowCount: Int
     }
 
@@ -2607,7 +2641,7 @@ final class RichLogitsRowStore {
     private(set) var record: (tokens: [llama_token], logitsStart: Int)?
     /// 確保済みの領域の大きさ (Floatの個数)
     private(set) var capacity = 0
-    /// 領域の先頭から有効な値の数 (記録を取り出した後も、次のassembleまでは前回の行として残る)
+    /// 領域の先頭から有効な値の数 (記録を取り出した後も、次の集約までは前回の行として残る)
     private var validFloatCount = 0
     private var buffer: UnsafeMutablePointer<Float>?
 
@@ -2621,24 +2655,26 @@ final class RichLogitsRowStore {
 
     /// 推論の開始時に決める、行の扱い
     struct InferenceStart: Equatable {
-        /// 今回の行を保持するか (保持しない場合はllama_get_logitsをそのまま使う)
+        /// 今回の行を保持するか (保持しない場合はllama_get_logitsをそのまま使用する)
         var keepsRows: Bool
-        /// 前回の行を使い回す範囲 (nilなら使い回さない)
+        /// 前回の行を再利用する範囲 (nilなら再利用しない)
         var reusePlan: ZenzContext.RichLogitsReusePlan?
-        /// 使い回す前回の行の先頭の位置 (使い回すときだけ値を持つ)
+        /// 再利用する前回の行の先頭の位置 (再利用する場合のみ値を持つ)
         var previousLogitsStart: Int?
     }
 
-    /// 推論の開始時に、今回の行を保持するかと、前回の行を使い回せる範囲を決める
+    /// 推論の開始時に、今回の行を保持するかと、前回の行を再利用できる範囲を決める
     ///
-    /// 評価用シーケンスの推論はKVキャッシュを書き換えるため、記録を必ず捨てる (行は次のassembleまで領域に残る)
+    /// 評価用シーケンスの推論はKVキャッシュを書き換えるため、記録を必ず捨てる (行は次の集約まで領域に残る)
+    ///
     /// 入力予測用シーケンスの推論は評価用シーケンスを書き換えないため、記録を残す
-    /// 評価用シーケンスで行を保持しない推論 (リッチ評価でない、または使い回しが無効) では、領域も解放する
+    ///
+    /// 評価用シーケンスで行を保持しない推論 (候補一覧用の評価でない、または再利用が無効) では、領域も解放する
     ///
     /// - Parameters:
     ///   - isEvaluationSequence: 評価用シーケンスの推論か
-    ///   - isRichEvaluation: リッチ評価か
-    ///   - reuseEnabled: 使い回しが有効か
+    ///   - isRichEvaluation: 候補一覧用の評価か
+    ///   - reuseEnabled: 再利用が有効か
     ///   - kvTokens: このシーケンスのKVキャッシュに入っているトークン列 (前回読ませたトークン列)
     ///   - tokens: 今回読ませるトークン列
     ///   - logitsStart: 今回ロジットが必要な開始位置
@@ -2670,7 +2706,7 @@ final class RichLogitsRowStore {
             self.release()
             return InferenceStart(keepsRows: false, reusePlan: nil, previousLogitsStart: nil)
         }
-        // 記録がKVキャッシュの内容と食い違う (別のシーケンスから写した、失敗で巻き戻したなど) ときは使い回さない
+        // 記録がKVキャッシュの内容と食い違う (別のシーケンスから写した、失敗で巻き戻した等) 場合は再利用しない
         guard let previous, previous.tokens == kvTokens,
               let plan = ZenzContext.richLogitsReusePlan(
                   previousTokens: previous.tokens,
@@ -2697,10 +2733,11 @@ final class RichLogitsRowStore {
     /// - Parameters:
     ///   - tokens: 今回読ませたトークン列
     ///   - logitsStart: 今回ロジットが必要な開始位置
-    ///   - reusedRows: 前回の行から使い回す範囲 (nilなら使い回さない)
-    ///   - freshRows: モデルが今回計算した行 (使い回した行の次の位置から並ぶ、全ての行を使い回すときはnilでよい)
-    /// - Returns: 位置`logitsStart`の行が先頭の領域
-    ///   必要な行が無いときはnil (記録も捨てる)
+    ///   - reusedRows: 前回の行から再利用する範囲 (nilなら再利用しない)
+    ///   - freshRows: モデルが今回計算した行 (再利用した行の次の位置から並ぶ、全ての行を再利用する場合はnilでよい)
+    /// - Returns: ロジットの開始位置の行が先頭の領域
+    ///
+    ///   必要な行が無い場合はnil (記録も捨てる)
     func assemble(
         tokens: [llama_token],
         logitsStart: Int,
@@ -2723,7 +2760,7 @@ final class RichLogitsRowStore {
         let reusedRowCount = reusedRows?.rowCount ?? 0
         let shift = reusedRows.map { (logitsStart - $0.previousLogitsStart) * self.rowWidth } ?? 0
         let preservedFloatCount = reusedRowCount > 0 ? shift + reusedRowCount * self.rowWidth : 0
-        // 前回の行が足りない、または今回計算した行が足りないときは集められない
+        // 前回の行が足りない、または今回計算した行が足りない場合は集められない
         guard logitsStart >= 0, rowCount > 0, shift >= 0, (0...rowCount).contains(reusedRowCount),
               preservedFloatCount <= self.validFloatCount,
               reusedRowCount == rowCount || freshRows != nil else {
@@ -2745,7 +2782,7 @@ final class RichLogitsRowStore {
 
     /// 必要な大きさの領域を用意する
     ///
-    /// 確保し直すときは先頭の`preservedFloatCount`個の値を写す
+    /// 確保し直す場合は、残す個数として指定された分の値を先頭から写す
     private func reserve(floatCount: Int, preservedFloatCount: Int) -> UnsafeMutablePointer<Float> {
         if let buffer = self.buffer, self.capacity >= floatCount {
             return buffer

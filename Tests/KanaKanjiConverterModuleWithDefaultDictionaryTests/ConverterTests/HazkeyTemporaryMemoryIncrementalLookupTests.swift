@@ -4,21 +4,21 @@ import Foundation
 import XCTest
 
 // [Hazkey Community Patch]
-// 一時学習 (保存前の学習) の語が、1文字ずつの差分変換でも全文変換と同じく使われることの回帰テストをまとめる
-// 一時学習の木は0始まりの終端位置 (語の長さ - 1) をキーに返し、DicdataStoreは語の長さとして絞り込んでいた
-// そのため、差分変換で最後に打った文字で終わる学習語が落ち、全文変換とだけ結果が食い違っていた
+// 一時学習 (保存前の学習) の語が、1文字ずつの差分変換でも全文変換と同じく使用されることの回帰テストをまとめる
+// 一時学習の木は0始まりの終端位置 (語の長さ-1) をキーに返し、DicdataStoreは語の長さとして絞り込んでいた
+// そのため、差分変換で最後に打った文字で終わる学習語が落ち、全文変換とのみ結果が食い違っていた
 /// 一時学習の語の差分変換での参照の回帰テストをまとめる
 ///
 /// 学習直後に1文字ずつ入力して変換しても、全文変換と同じく学習した表記が先頭になる
 final class HazkeyTemporaryMemoryIncrementalLookupTests: XCTestCase {
     /// 検証用の学習データ置き場
     ///
-    /// テストごとに作り、終了時に削除する
+    /// テストごとに作成し、終了時に削除する
     private var memoryDirectoryURL: URL!
 
-    /// 学習データ置き場を作る
+    /// 学習データ置き場を作成する
     ///
-    /// 一時学習を有効にするため書き込み可能な置き場が要る
+    /// 一時学習を有効にするため書き込み可能な置き場が必要
     override func setUpWithError() throws {
         try super.setUpWithError()
         let url = FileManager.default.temporaryDirectory
@@ -38,9 +38,9 @@ final class HazkeyTemporaryMemoryIncrementalLookupTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    /// 検証用の変換要求を作る
+    /// 検証用の変換要求を作成する
     ///
-    /// 学習は入出力とも有効にし、予測・誤字訂正・Zenzaiは無効にして本変換の辞書参照だけを比べる
+    /// 学習は入出力とも有効にし、予測・誤字訂正・Zenzaiは無効にして本変換の辞書参照のみを比べる
     ///
     /// - Returns: 固定条件の変換要求
     private func requestOptions() -> ConvertRequestOptions {
@@ -65,7 +65,7 @@ final class HazkeyTemporaryMemoryIncrementalLookupTests: XCTestCase {
         )
     }
 
-    /// 読み全体を一度に入れた組成テキストを作る
+    /// 読み全体を一度に入れた組成テキストを作成する
     ///
     /// 新しい組成の最初の変換は全文変換 (kana2lattice_all) になる
     ///
@@ -108,7 +108,9 @@ final class HazkeyTemporaryMemoryIncrementalLookupTests: XCTestCase {
     ///   - reading: 検証する読み
     ///   - converter: 変換器
     ///   - options: 変換要求
-    /// - Returns: 学習した候補と学習前の先頭の表記。前提を満たす候補が無ければ nil
+    /// - Returns: 学習した候補と学習前の先頭の表記
+    ///
+    /// 前提を満たす候補が無ければnil
     private func learnNonTopSingleWordCandidate(
         reading: String,
         converter: KanaKanjiConverter,
@@ -162,7 +164,7 @@ final class HazkeyTemporaryMemoryIncrementalLookupTests: XCTestCase {
 
     /// 読みの最後に打った文字で終わる一時学習の語が、差分変換で落ちないことを検証する
     ///
-    /// 修正前は語の長さと差分変換の最小の長さが等しいときに絞り込みで落ちていた
+    /// 修正前は語の長さと差分変換の最小の長さが等しい時に絞り込みで落ちていた
     func testIncrementalConversionUsesTemporaryMemoryEndingAtLastCharacter() {
         self.assertIncrementalConversionUsesTemporaryMemory(reading: "きかい")
         self.assertIncrementalConversionUsesTemporaryMemory(reading: "こうえん")
@@ -170,7 +172,7 @@ final class HazkeyTemporaryMemoryIncrementalLookupTests: XCTestCase {
 
     /// 長さ1の一時学習の語が、全文変換で落ちないことを検証する
     ///
-    /// 修正前は長さ1の語のキーが0になり、全文変換でも絞り込み (minCount = 1) で落ちていた
+    /// 修正前は長さ1の語のキーが0になり、全文変換でも最小長1の絞り込みで落ちていた
     func testWholeConversionUsesSingleCharacterTemporaryMemory() {
         let options = self.requestOptions()
         let converter = KanaKanjiConverter.withDefaultDictionary()

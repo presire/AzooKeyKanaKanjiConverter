@@ -2,11 +2,12 @@ import Foundation
 import XCTest
 @testable import KanaKanjiConverterModule
 
-/// Linuxのllama.cpp直接経路で使う訂正履歴の保存先と削除を確かめる
+/// Linuxのllama.cpp直接経路で使用する訂正履歴の保存先と削除を確かめる
 ///
-/// - Note: [Hazkey Community Patch] Nagamochiの訂正履歴 (Linux)
+/// - Note: [Hazkey Community Patch]
+///   Nagamochiの訂正履歴 (Linux)
 final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
-    /// 一時ディレクトリを作り、テストの終了時に消す
+    /// 一時ディレクトリを作成し、テストの終了時に消す
     private func makeRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -14,7 +15,7 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
         return root
     }
 
-    /// 読みと表記から語を作る
+    /// 読みと表記から語を作成する
     private func term(_ reading: String, _ surface: String) throws -> NagamochiCorrectionTerm {
         try XCTUnwrap(NagamochiCorrectionTerm(reading: reading, surface: surface))
     }
@@ -38,7 +39,7 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
         XCTAssertThrowsError(try NagamochiCorrectionHistory(root: root, model: model, backendID: "a/b"))
     }
 
-    /// モデルの指紋はプロセスの中で使い回し、内容を書き換えたモデルでは計算し直す
+    /// モデルの指紋はプロセスの中で再利用し、内容を書き換えたモデルでは計算し直す
     func testFingerprintIsReusedUntilModelChanges() throws {
         let root = try makeRoot()
         let model = root.appendingPathComponent("model.gguf")
@@ -49,8 +50,8 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
         XCTAssertEqual(NagamochiCorrectionHistory.FingerprintCache.shared.value(for: identity),
                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 
-        // 同じ大きさの内容へ書き換えると、同一性が変わり新しい指紋の保存先を使う
-        // (ファイル時刻の刻みは数ミリ秒のことがあるため、少し待ってから書き換える)
+        // 同じ大きさの内容へ書き換えると、同一性が変わり新しい指紋の保存先を使用する
+        // (ファイル時刻の刻みは数ミリ秒のことがあるため、少し待機してから書き換える)
         Thread.sleep(forTimeInterval: 0.05)
         let handle = try FileHandle(forWritingTo: model)
         try handle.write(contentsOf: Data("abd".utf8))
@@ -62,7 +63,7 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
                        ["a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9"])
     }
 
-    /// 別名に一致した記録も消し、1件も消さないときは索引を書き換えない
+    /// 別名に一致した記録も消し、1件も消さない時は索引を書き換えない
     func testForgetMatchesAliasesAndKeepsIndexWhenNothingMatches() throws {
         let root = try makeRoot()
         let store = NagamochiCorrectionHistory(directory: root)
@@ -98,7 +99,7 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
         })
     }
 
-    /// Zenzaiが無効なときは記録せず、再帰型モデルを読み込んでいないときは保存先を作らない
+    /// Zenzaiが無効な時は記録せず、再帰型モデルを読み込んでいない時は保存先を作成しない
     func testRecordAndResetSkipWithoutRecurrentModel() throws {
         let root = try makeRoot()
         let converter = KanaKanjiConverter(dicdataStore: DicdataStore(dictionaryURL: root))
@@ -127,7 +128,7 @@ final class HazkeyNagamochiCorrectionHistoryTests: XCTestCase {
         ))
     }
 
-    /// 訂正履歴のキャッシュを捨てると、記録を使った変換の評価済み候補は再利用しない
+    /// 訂正履歴のキャッシュを捨てると、記録を使用した変換の評価済み候補は再利用しない
     func testDiscardCacheDropsEvaluatedCandidateOfHistoryConversion() throws {
         let root = try makeRoot()
         let converter = KanaKanjiConverter(dicdataStore: DicdataStore(dictionaryURL: root))

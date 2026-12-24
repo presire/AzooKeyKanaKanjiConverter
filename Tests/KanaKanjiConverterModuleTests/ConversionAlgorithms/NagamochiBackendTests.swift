@@ -1,6 +1,6 @@
 // [Hazkey Community Patch]
-// この試験は上流のNagamochi専用バックエンド (NeuralRuntime経由のdylib) を検証する。
-// Linux・Windowsはllama.cppを直接呼ぶ経路 (Package.swiftのHazkeyDirectLlama) で再帰型モデルを推論し、このバックエンドを構築しないため除外する。
+// この試験は上流のNagamochi専用バックエンド (NeuralRuntime経由の動的ライブラリ) を検証する
+// Linux・Windowsはllama.cppを直接呼ぶ経路 (Package.swiftのHazkeyDirectLlama) で再帰型モデルを推論し、このバックエンドを構築しないため除外する
 #if !os(Linux) && !os(Windows)
 import Foundation
 import XCTest

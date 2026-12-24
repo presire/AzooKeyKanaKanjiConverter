@@ -25,7 +25,8 @@ public final class LatticeNode {
     }
     private var registeredNodePayload: RegisteredNodePayload?
     // [Hazkey Community Patch]
-    /// 制約なしの探索で確定した`prevs`
+    /// 制約なしの探索で確定した、このノードへ至る経路
+    ///
     /// 手前の文字と辞書データが変わらない限り、文末へ文字を加えても同じ値になる
     var unconstrainedForward: UnconstrainedForward?
 

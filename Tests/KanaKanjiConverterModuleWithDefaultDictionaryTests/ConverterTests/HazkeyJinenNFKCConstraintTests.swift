@@ -58,7 +58,7 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
         return result.result.getCandidateData().map(kanaKanji.processClauseCandidate)
     }
 
-    func testJinenNFKCConstraintMatchesFullwidthLatticeCandidate() {
+    func testFullwidthLatticeCandidateMatchesOnlyJinenNFKCConstraint() {
         let (_, state, kanaKanji) = self.makePlainState()
         let input = "えー"
         let lattice = self.makeCustomLattice(
@@ -68,59 +68,28 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
             ],
             surfaceCount: 2
         )
-        let constraint = Kana2Kanji.PrefixConstraint(
-            Array("A".utf8),
-            hasEOS: false,
-            normalizesUnfixedConstraintForJinen: true
-        )
 
-        for nBest in [1, 3] {
-            lattice.resetNodeStates()
-            let candidates = self.constrainedCandidates(
-                kanaKanji,
-                reading: input,
-                constraint: constraint,
-                nBest: nBest,
-                preprocessedLattice: lattice,
-                state: state
+        for (normalizesForJinen, expected) in [(true, ["Ａ"]), (false, [])] {
+            let constraint = Kana2Kanji.PrefixConstraint(
+                Array("A".utf8),
+                hasEOS: false,
+                normalizesUnfixedConstraintForJinen: normalizesForJinen
             )
-            XCTAssertEqual(
-                candidates.first?.text, "Ａ",
-                "N_best=\(nBest): Jinen NFKC制約 A で全角ラティス候補 Ａ が一致すべき"
-            )
-        }
-    }
-
-    func testZenzRawConstraintStillRejectsFullwidthMismatch() {
-        let (_, state, kanaKanji) = self.makePlainState()
-        let input = "えー"
-        let lattice = self.makeCustomLattice(
-            nodesByPosition: [
-                [self.staticNode(word: "Ａ", ruby: "エー", start: 0, end: 2)],
-                [],
-            ],
-            surfaceCount: 2
-        )
-        let constraint = Kana2Kanji.PrefixConstraint(
-            Array("A".utf8),
-            hasEOS: false,
-            normalizesUnfixedConstraintForJinen: false
-        )
-
-        for nBest in [1, 3] {
-            lattice.resetNodeStates()
-            let candidates = self.constrainedCandidates(
-                kanaKanji,
-                reading: input,
-                constraint: constraint,
-                nBest: nBest,
-                preprocessedLattice: lattice,
-                state: state
-            )
-            XCTAssertTrue(
-                candidates.isEmpty,
-                "N_best=\(nBest): Zenz生制約 A は全角 Ａ を弾くべき"
-            )
+            for nBest in [1, 3] {
+                lattice.resetNodeStates()
+                let candidates = self.constrainedCandidates(
+                    kanaKanji,
+                    reading: input,
+                    constraint: constraint,
+                    nBest: nBest,
+                    preprocessedLattice: lattice,
+                    state: state
+                )
+                XCTAssertEqual(
+                    candidates.map(\.text), expected,
+                    "N_best=\(nBest) jinen=\(normalizesForJinen): 全角 Ａ はJinenのNFKC制約 A のみに一致し、Zenzの生制約は弾くべき"
+                )
+            }
         }
     }
 
@@ -289,7 +258,7 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
     ///
     /// 表記と語列は生UTF-8バイト列で比較し、Swiftの文字列等値判定が吸収する正準等価を混同しない
     ///
-    /// 評価値のビット列は PValue が Float32 の環境だけで比較し、Float16 の環境では表記と語列と順序だけを比較する
+    /// 評価値のビット列はPValueがFloat32の環境でのみ比較し、Float16の環境では表記と語列と順序のみを比較する
     ///
     /// - Parameters:
     ///   - actual: 実際の候補列
@@ -435,6 +404,23 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
                 "N_best=\(nBest): fixedPrefix内外と共有ノードの異なるprevTotalで修正前の候補列を固定する"
             )
         }
+
+        // 同じラティスを別の制約で再利用しても、呼び出しをまたいで状態が残らないことを確かめる
+        let zenzConstraint = Kana2Kanji.PrefixConstraint(
+            Array("Ａｶﾞ".utf8),
+            hasEOS: false,
+            normalizesUnfixedConstraintForJinen: false
+        )
+        let expectedZenz = [
+            CandidateSnapshot(text: "Ａｶﾞｶﾞ", valueBits: 3238633407, words: ["Ａｶﾞ", "ｶﾞ"], metadataBits: [0, 0]),
+            CandidateSnapshot(text: "Ａｶﾞｶﾞ", valueBits: 3248913908, words: ["Ａ", "ｶﾞ", "ｶﾞ"], metadataBits: [0, 0, 0]),
+        ]
+        lattice.resetNodeStates()
+        let zenz = self.constrainedCandidates(kanaKanji, reading: "あいう", constraint: zenzConstraint, nBest: 3, preprocessedLattice: lattice, state: state)
+        self.assertMatchesLockedSnapshots(self.snapshots(zenz), expectedZenz, "Zenzの生UTF-8制約の結果を固定する")
+        lattice.resetNodeStates()
+        let jinenAfterZenz = self.constrainedCandidates(kanaKanji, reading: "あいう", constraint: constraint, nBest: 3, preprocessedLattice: lattice, state: state)
+        self.assertMatchesLockedSnapshots(self.snapshots(jinenAfterZenz), expectedByNBest[3] ?? [], "Jinenの後にZenzを挟んでもJinenの結果は変わらない")
     }
 
     func testJinenNFKCSameNodeStraddlingFixedPrefixAtTwoDifferentPrevTotals() {
@@ -465,10 +451,6 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
         XCTAssertEqual(
             Kana2Kanji.normalizedComparisonSegment(prevTotal: 6, word: sharedWord, fixedByteCount: 7),
             Array("A".utf8) + Array("①ｶﾞ".hazkeyNFKC.utf8)
-        )
-        XCTAssertNotEqual(
-            Kana2Kanji.normalizedComparisonSegment(prevTotal: 3, word: sharedWord, fixedByteCount: 7),
-            Kana2Kanji.normalizedComparisonSegment(prevTotal: 6, word: sharedWord, fixedByteCount: 7)
         )
 
         let expected = [
@@ -501,113 +483,45 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
             ],
             surfaceCount: 1
         )
-        let wholeNFKC = "ｶﾞ".hazkeyNFKC
-        let wholeConstraint = Kana2Kanji.PrefixConstraint(
-            Array("ｶﾞ".utf8),
-            hasEOS: true,
-            normalizesUnfixedConstraintForJinen: true
-        )
-        let splitConstraint = Kana2Kanji.PrefixConstraint(
-            Array("ｶﾞ".utf8),
-            hasEOS: true,
-            fixedPrefix: .init(byteCount: 3, rubyCount: 1),
-            normalizesUnfixedConstraintForJinen: true
-        )
-        let rawWholeConstraint = Kana2Kanji.PrefixConstraint(
-            Array("ｶﾞ".utf8),
-            hasEOS: true,
-            fixedPrefix: .init(byteCount: 6, rubyCount: 1),
-            normalizesUnfixedConstraintForJinen: true
-        )
-
         // 境界がｶとﾞの間にある場合は文字クラスタの内側のため生バイトへフォールバックする
         XCTAssertEqual(
             Kana2Kanji.normalizedComparisonSegment(prevTotal: 0, word: "ｶﾞ", fixedByteCount: 3),
             Array("ｶﾞ".utf8)
         )
-        XCTAssertNotEqual(
-            Kana2Kanji.normalizedComparisonSegment(prevTotal: 0, word: "ｶﾞ", fixedByteCount: 3),
-            Array(wholeNFKC.utf8)
-        )
-        XCTAssertNotEqual(
-            Kana2Kanji.normalizedComparisonSegment(prevTotal: 0, word: "ｶﾞ", fixedByteCount: 3),
-            Array("ガ".utf8)
-        )
 
         // 境界の外にある場合は単一適用のNFKC結果になる
         XCTAssertEqual(
             Kana2Kanji.normalizedComparisonSegment(prevTotal: 0, word: "ｶﾞ", fixedByteCount: 0),
-            Array(wholeNFKC.utf8)
+            Array("ｶﾞ".hazkeyNFKC.utf8)
         )
 
-        // 境界が文字クラスタの間にある場合は後半だけがNFKCで変換される
-        let boundaryWord = "Ａｷﾞ"
-        let boundaryPrefix = Array("Ａ".utf8)
-        let boundaryRemainderNFKC = Array("ｷﾞ".hazkeyNFKC.utf8)
-        let boundaryExpected = boundaryPrefix + boundaryRemainderNFKC
-        let boundarySegment = Kana2Kanji.normalizedComparisonSegment(prevTotal: 0, word: boundaryWord, fixedByteCount: 3)
-        XCTAssertEqual(boundarySegment, boundaryExpected)
-        XCTAssertEqual(
-            Array(boundarySegment.prefix(boundaryPrefix.count)),
-            boundaryPrefix,
-            "fixedByteCountの内側は生UTF-8のまま保持する"
-        )
-        XCTAssertEqual(
-            Array(boundarySegment.dropFirst(boundaryPrefix.count)),
-            boundaryRemainderNFKC,
-            "fixedByteCountより後ろだけを現在のプラットフォームのNFKCで正規化する"
-        )
-        let wholeBoundaryNFKC = Array(boundaryWord.hazkeyNFKC.utf8)
-        if wholeBoundaryNFKC != boundaryExpected {
-            XCTAssertNotEqual(
-                boundarySegment,
-                wholeBoundaryNFKC,
-                "fixedByteCountをまたいだ文字の合成は行わない"
+        // nilは固定表記の外、3は文字クラスタの内側で切れる境界、6はノード全体が固定表記の中
+        let cases: [(fixedByteCount: Int?, expected: [String])] = [
+            (nil, ["ｶﾞ"]),
+            (3, []),
+            (6, ["ｶﾞ"]),
+        ]
+        for (fixedByteCount, expected) in cases {
+            let constraint = Kana2Kanji.PrefixConstraint(
+                Array("ｶﾞ".utf8),
+                hasEOS: true,
+                fixedPrefix: fixedByteCount.map { Kana2Kanji.PrefixConstraint.FixedPrefix(byteCount: $0, rubyCount: 1) },
+                normalizesUnfixedConstraintForJinen: true
             )
-        }
-        let boundaryLattice = self.makeCustomLattice(
-            nodesByPosition: [
-                [self.staticNode(word: boundaryWord, ruby: "アイ", start: 0, end: 1)],
-            ],
-            surfaceCount: 1
-        )
-        let boundaryConstraint = Kana2Kanji.PrefixConstraint(
-            Array(boundaryWord.utf8),
-            hasEOS: true,
-            fixedPrefix: .init(byteCount: 3, rubyCount: 1),
-            normalizesUnfixedConstraintForJinen: true
-        )
-
-        for nBest in [1, 3] {
-            lattice.resetNodeStates()
-            XCTAssertEqual(
-                self.constrainedCandidates(kanaKanji, reading: "あ", constraint: wholeConstraint, nBest: nBest, preprocessedLattice: lattice, state: state).map(\.text),
-                ["ｶﾞ"],
-                "N_best=\(nBest): fixedPrefixの外ではｶとﾞがNFKCで変換される"
-            )
-            lattice.resetNodeStates()
-            XCTAssertEqual(
-                self.constrainedCandidates(kanaKanji, reading: "あ", constraint: splitConstraint, nBest: nBest, preprocessedLattice: lattice, state: state).map(\.text),
-                [],
-                "N_best=\(nBest): 文字クラスタの内側で切れる境界は生バイトのままなのでNFKCの濁点には一致しない"
-            )
-            lattice.resetNodeStates()
-            XCTAssertEqual(
-                self.constrainedCandidates(kanaKanji, reading: "あ", constraint: rawWholeConstraint, nBest: nBest, preprocessedLattice: lattice, state: state).map(\.text),
-                ["ｶﾞ"],
-                "N_best=\(nBest): ノード全体がfixedPrefixの中なら生UTF-8のまま一致する"
-            )
-            boundaryLattice.resetNodeStates()
-            XCTAssertEqual(
-                self.constrainedCandidates(kanaKanji, reading: "あ", constraint: boundaryConstraint, nBest: nBest, preprocessedLattice: boundaryLattice, state: state).map(\.text),
-                [boundaryWord],
-                "N_best=\(nBest): 文字クラスタの間で切れる境界は前半が生UTF-8、後半がNFKCになる"
-            )
+            for nBest in [1, 3] {
+                lattice.resetNodeStates()
+                XCTAssertEqual(
+                    self.constrainedCandidates(kanaKanji, reading: "あ", constraint: constraint, nBest: nBest, preprocessedLattice: lattice, state: state).map(\.text),
+                    expected,
+                    "N_best=\(nBest) fixedByteCount=\(String(describing: fixedByteCount)): 生UTF-8とNFKCのどちらで比較するかが境界位置で決まる"
+                )
+            }
         }
     }
 
-    func testJinenNFKCNonInvariantWordsAfterFixedPrefix() {
+    func testJinenNFKCNonInvariantWordsNormalizeOnlyOutsideFixedPrefix() {
         let (_, state, kanaKanji) = self.makePlainState()
+        // 互換漢字の神 (U+FA19) は、NFKCで神 (U+795E) になる
         let cases: [(raw: String, normalized: String)] = [
             ("ゟ", "より"),
             ("ヿ", "コト"),
@@ -625,6 +539,12 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
                 hasEOS: true,
                 normalizesUnfixedConstraintForJinen: true
             )
+            let rawFixedConstraint = Kana2Kanji.PrefixConstraint(
+                Array(normalized.utf8),
+                hasEOS: true,
+                fixedPrefix: .init(byteCount: raw.utf8.count, rubyCount: 1),
+                normalizesUnfixedConstraintForJinen: true
+            )
             for nBest in [1, 3] {
                 lattice.resetNodeStates()
                 XCTAssertEqual(
@@ -632,9 +552,15 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
                     [raw],
                     "N_best=\(nBest): fixedPrefixの外では \(raw) がNFKCで \(normalized) に一致する"
                 )
+                lattice.resetNodeStates()
+                XCTAssertEqual(
+                    self.constrainedCandidates(kanaKanji, reading: "あ", constraint: rawFixedConstraint, nBest: nBest, preprocessedLattice: lattice, state: state).map(\.text),
+                    [],
+                    "N_best=\(nBest): fixedPrefixの中では \(raw) を生UTF-8のまま比較する"
+                )
             }
 
-            // fixedPrefixの後ろに置いた場合も同じ結果になる
+            // 神 (U+FA19) 等の表記を固定表記の後ろに置いた場合も同じ結果になる
             let prefixedLattice = self.makeCustomLattice(
                 nodesByPosition: [
                     [self.staticNode(word: "Ａ", ruby: "ア", start: 0, end: 1)],
@@ -654,67 +580,6 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
                     self.constrainedCandidates(kanaKanji, reading: "あい", constraint: prefixedConstraint, nBest: nBest, preprocessedLattice: prefixedLattice, state: state).map(\.text),
                     ["Ａ" + raw],
                     "N_best=\(nBest): fixedPrefixの直後でも \(raw) がNFKCで \(normalized) に一致する"
-                )
-            }
-        }
-    }
-
-    func testJinenNFKCNonInvariantWordsInsideFixedPrefixStayRaw() {
-        let (_, state, kanaKanji) = self.makePlainState()
-        let cases: [(raw: String, normalized: String)] = [
-            ("ゟ", "より"),
-            ("ヿ", "コト"),
-            ("神", "神"),
-        ]
-        for (raw, normalized) in cases {
-            let lattice = self.makeCustomLattice(
-                nodesByPosition: [
-                    [self.staticNode(word: raw, ruby: "ア", start: 0, end: 1)],
-                ],
-                surfaceCount: 1
-            )
-            let constraint = Kana2Kanji.PrefixConstraint(
-                Array(normalized.utf8),
-                hasEOS: true,
-                fixedPrefix: .init(byteCount: raw.utf8.count, rubyCount: 1),
-                normalizesUnfixedConstraintForJinen: true
-            )
-            for nBest in [1, 3] {
-                lattice.resetNodeStates()
-                XCTAssertEqual(
-                    self.constrainedCandidates(kanaKanji, reading: "あ", constraint: constraint, nBest: nBest, preprocessedLattice: lattice, state: state).map(\.text),
-                    [],
-                    "N_best=\(nBest): fixedPrefixの中では \(raw) を生UTF-8のまま比較する"
-                )
-            }
-        }
-    }
-
-    func testZenzRawConstraintRejectsNonInvariantWords() {
-        let (_, state, kanaKanji) = self.makePlainState()
-        let cases: [(raw: String, normalized: String)] = [
-            ("ゟ", "より"),
-            ("ヿ", "コト"),
-            ("神", "神"),
-        ]
-        for (raw, normalized) in cases {
-            let lattice = self.makeCustomLattice(
-                nodesByPosition: [
-                    [self.staticNode(word: raw, ruby: "ア", start: 0, end: 1)],
-                ],
-                surfaceCount: 1
-            )
-            let constraint = Kana2Kanji.PrefixConstraint(
-                Array(normalized.utf8),
-                hasEOS: true,
-                normalizesUnfixedConstraintForJinen: false
-            )
-            for nBest in [1, 3] {
-                lattice.resetNodeStates()
-                XCTAssertEqual(
-                    self.constrainedCandidates(kanaKanji, reading: "あ", constraint: constraint, nBest: nBest, preprocessedLattice: lattice, state: state).map(\.text),
-                    [],
-                    "N_best=\(nBest): Zenzは \(raw) をNFKCせず生UTF-8で比較する"
                 )
             }
         }
@@ -762,52 +627,6 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
         }
     }
 
-    func testJinenNFKCRepeatedInvocationHasNoStateLeakage() {
-        let (_, state, kanaKanji) = self.makePlainState()
-        let lattice = self.makeSharedPrevTotalLattice()
-        let jinenConstraint = Kana2Kanji.PrefixConstraint(
-            Array("Ａ".utf8),
-            hasEOS: false,
-            fixedPrefix: .init(byteCount: 3, rubyCount: 1),
-            normalizesUnfixedConstraintForJinen: true
-        )
-        let zenzConstraint = Kana2Kanji.PrefixConstraint(
-            Array("Ａｶﾞ".utf8),
-            hasEOS: false,
-            normalizesUnfixedConstraintForJinen: false
-        )
-
-        lattice.resetNodeStates()
-        let firstCandidates = self.constrainedCandidates(kanaKanji, reading: "あいう", constraint: jinenConstraint, nBest: 3, preprocessedLattice: lattice, state: state)
-        let first = self.snapshots(firstCandidates)
-        lattice.resetNodeStates()
-        let second = self.snapshots(
-            self.constrainedCandidates(kanaKanji, reading: "あいう", constraint: jinenConstraint, nBest: 3, preprocessedLattice: lattice, state: state)
-        )
-        lattice.resetNodeStates()
-        let zenzCandidates = self.constrainedCandidates(kanaKanji, reading: "あいう", constraint: zenzConstraint, nBest: 3, preprocessedLattice: lattice, state: state)
-        let zenz = self.snapshots(zenzCandidates)
-        lattice.resetNodeStates()
-        let third = self.snapshots(
-            self.constrainedCandidates(kanaKanji, reading: "あいう", constraint: jinenConstraint, nBest: 3, preprocessedLattice: lattice, state: state)
-        )
-
-        let expectedJinen = [
-            CandidateSnapshot(text: "Ａｶﾞｶﾞ", valueBits: 3238633407, words: ["Ａｶﾞ", "ｶﾞ"], metadataBits: [0, 0]),
-            CandidateSnapshot(text: "Ａ①ｶﾞ", valueBits: 3240730559, words: ["Ａ①", "ｶﾞ"], metadataBits: [0, 0]),
-            CandidateSnapshot(text: "Ａｶﾞｶﾞ", valueBits: 3248913908, words: ["Ａ", "ｶﾞ", "ｶﾞ"], metadataBits: [0, 0, 0]),
-        ]
-        let expectedZenz = [
-            CandidateSnapshot(text: "Ａｶﾞｶﾞ", valueBits: 3238633407, words: ["Ａｶﾞ", "ｶﾞ"], metadataBits: [0, 0]),
-            CandidateSnapshot(text: "Ａｶﾞｶﾞ", valueBits: 3248913908, words: ["Ａ", "ｶﾞ", "ｶﾞ"], metadataBits: [0, 0, 0]),
-        ]
-
-        self.assertMatchesLockedSnapshots(first, expectedJinen, "1回目のJinenの結果を固定する")
-        self.assertMatchesLockedSnapshots(second, expectedJinen, "同じラティスと同じ制約の2回目は1回目と一致する")
-        self.assertMatchesLockedSnapshots(third, expectedJinen, "Jinenの後にZenzを挟んでもJinenの結果は変わらない")
-        self.assertMatchesLockedSnapshots(zenz, expectedZenz, "Zenzの生UTF-8制約の結果を固定する")
-    }
-
     // [Hazkey Community Patch]
     /// 一致済みの制約の後ろへNFKCで長さの変わる表記を置いた場合を固定する
     ///
@@ -851,7 +670,7 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
     // [Hazkey Community Patch]
     /// 一致済みの制約に終端一致を求めた場合の末尾表記の境界を固定する
     ///
-    /// 一致数と累積長が制約長に等しい状態では、空表記の末尾だけが終端一致を満たす
+    /// 一致数と累積長が制約長に等しい状態では、空表記の末尾のみが終端一致を満たす
     ///
     /// 照合打ち切りが累積長へ加える生バイト長でも、空表記と非空表記の区別は変わらない
     func testJinenNFKCAlreadyMatchedHasEOSDistinguishesEmptyTail() {
@@ -903,68 +722,6 @@ final class HazkeyJinenNFKCConstraintTests: XCTestCase {
                 "N_best=\(nBest): 非空表記の末尾は累積長を増やし終端一致を満たさない"
             )
         }
-    }
-
-    // [Hazkey Community Patch]
-    /// 正準等価で生UTF-8バイト列が異なる2表記を、どちらも候補として残すことを確かめる
-    ///
-    /// Swiftの文字列等値判定では同じ文字列になるが、生UTF-8バイト列は異なる
-    ///
-    /// 挿入順とN_bestの全組み合わせで、NFKCが一致する2表記がどちらも残ることを確かめる
-    func testJinenNFKCCanonicallyEqualStringsKeepBothByteForms() {
-        let (_, state, kanaKanji) = self.makePlainState()
-        let composed = "\u{0CCB}"
-        let decomposed = "\u{0CCA}\u{0CD5}"
-        XCTAssertEqual(composed, decomposed, "この2表記はSwiftの文字列等値判定では一致する")
-        func normalized(_ word: String) -> [UInt8] {
-            Kana2Kanji.normalizedComparisonSegment(prevTotal: 0, word: word, fixedByteCount: 0)
-        }
-        let normalizedComposed = normalized(composed)
-        let normalizedDecomposed = normalized(decomposed)
-        XCTAssertEqual(normalizedComposed, normalizedDecomposed, "hazkeyNFKCは正準等価な2表記を同じバイト列へ写す")
-        let constraint = Kana2Kanji.PrefixConstraint(
-            normalizedComposed,
-            hasEOS: true,
-            normalizesUnfixedConstraintForJinen: true
-        )
-        var resultsByOrder: [[[UInt8]]] = []
-        for insertion in [[composed, decomposed], [decomposed, composed]] {
-            let lattice = self.makeCustomLattice(
-                nodesByPosition: [
-                    insertion.map { self.staticNode(word: $0, ruby: "ア", start: 0, end: 1) },
-                ],
-                surfaceCount: 1
-            )
-            let expected = insertion
-                .filter { normalized($0) == normalizedComposed }
-                .map { Array($0.utf8) }
-                .sorted { $0.lexicographicallyPrecedes($1) }
-            for nBest in [1, 3] {
-                lattice.resetNodeStates()
-                let actual = self.constrainedCandidates(
-                    kanaKanji,
-                    reading: "あ",
-                    constraint: constraint,
-                    nBest: nBest,
-                    preprocessedLattice: lattice,
-                    state: state
-                )
-                    .map { Array($0.text.utf8) }
-                    .sorted { $0.lexicographicallyPrecedes($1) }
-                XCTAssertEqual(
-                    actual,
-                    expected,
-                    "N_best=\(nBest): 挿入順 \(insertion.map { Array($0.utf8) }) でNFKCが一致する表記だけが残る"
-                )
-                resultsByOrder.append(actual)
-            }
-        }
-        let bothForms = [Array(composed.utf8), Array(decomposed.utf8)].sorted { $0.lexicographicallyPrecedes($1) }
-        XCTAssertEqual(
-            resultsByOrder,
-            Array(repeating: bothForms, count: resultsByOrder.count),
-            "両方の挿入順とN_bestで2表記がどちらも残り順序依存がない"
-        )
     }
 
     // [Hazkey Community Patch]

@@ -1,23 +1,24 @@
 @testable import KanaKanjiConverterModule
 import XCTest
 
+// [Hazkey Community Patch]
 /// resolveDeviceConfigの回帰テストをまとめる
 ///
-/// 実際の振り分け先であるcreateDeviceConfigの背後にある純粋な分類処理だけを検証する
+/// 実際の振り分け先であるcreateDeviceConfigの背後にある純粋な分類処理のみを検証する
 ///
 /// llama.cppのVulkanバックエンドは統合GPUをGGML_BACKEND_DEVICE_TYPE_IGPUとして報告する
 ///
 /// 専用メモリを持つGGML_BACKEND_DEVICE_TYPE_GPUとは別種別だが、どちらもモデルの層をオフロードできる
 ///
-/// 実GPUやllama.cppには触れず、GGMLBackendDeviceの単純な初期化子で合成デバイスを作って検証する
+/// 実GPUやllama.cppには触れず、GGMLBackendDeviceの単純な初期化子で合成デバイスを作成して検証する
 ///
-/// - Note: 装置設定APIは7ka-hiira/AzooKeyKanaKanjiConverterのcommit 8b4befcから移植した
+/// - Note: デバイス構成のAPIは7ka-hiira/AzooKeyKanaKanjiConverterのcommit 8b4befcから移植した
 ///
 /// - Note: .igpuのGPU扱いはcommit 38ef2faによるpresire独自の拡張である
 final class GGMLBackendDeviceSelectionTests: XCTestCase {
     /// 名前指定した統合GPUが要求どおりの層数を受け取ることを検証する
     ///
-    /// AMD APUなどの統合GPUはホストメモリを使うが、専用GPUと同様にオフロード可能である
+    /// AMD APU等の統合GPUはホストメモリを使用するが、専用GPUと同様にオフロード可能である
     func testResolveDeviceConfigTreatsIntegratedGPUAsGPUCapable() {
         let devices = [
             GGMLBackendDevice(name: "Vulkan0", description: "AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)", type: .igpu),
@@ -47,7 +48,7 @@ final class GGMLBackendDeviceSelectionTests: XCTestCase {
 
     /// CPU種別のデバイスでは層数が0に強制されることを検証する
     ///
-    /// CPUに層を載せる指定でも推論には使えないため、層数要求を無視する
+    /// CPUに層を載せる指定でも推論には使用できないため、層数要求を無視する
     func testResolveDeviceConfigForcesZeroLayersForCPUDevice() {
         let devices = [
             GGMLBackendDevice(name: "CPU", description: "Generic CPU", type: .cpu),
@@ -61,7 +62,7 @@ final class GGMLBackendDeviceSelectionTests: XCTestCase {
 
     /// 分類不能と加速器種別でも層数が0に強制されることを検証する
     ///
-    /// GPUでも統合GPUでもない装置へ層を割り当てない
+    /// GPUでも統合GPUでもないデバイスへ層を割り当てない
     func testResolveDeviceConfigForcesZeroLayersForUnknownOrAccelDeviceType() {
         let devices = [
             GGMLBackendDevice(name: "Weird0", description: "Unclassified device", type: .unknown),
@@ -74,7 +75,7 @@ final class GGMLBackendDeviceSelectionTests: XCTestCase {
 
     /// 存在しないデバイス名ではCPUへフォールバックすることを検証する
     ///
-    /// 指定名が一覧に無いときは利用可能なCPU装置を選び、層数は0にする
+    /// 指定名が一覧に無い時は利用可能なCPUのデバイスを選び、層数は0にする
     func testResolveDeviceConfigFallsBackToCPUWhenRequestedDeviceNameIsAbsent() {
         let devices = [
             GGMLBackendDevice(name: "Vulkan0", description: "Some GPU", type: .igpu),
@@ -87,7 +88,7 @@ final class GGMLBackendDeviceSelectionTests: XCTestCase {
         XCTAssertEqual(config.gpuLayers, 0)
     }
 
-    /// 装置が空のときは装置名なしで層数0を返すことを検証する
+    /// デバイスが無い時は、デバイス名なしで層数0を返すことを検証する
     ///
     /// 列挙に失敗した環境でも呼び出し側がCPU専用として続けられる
     func testResolveDeviceConfigReturnsNilDeviceWhenNoDevicesEnumerated() {

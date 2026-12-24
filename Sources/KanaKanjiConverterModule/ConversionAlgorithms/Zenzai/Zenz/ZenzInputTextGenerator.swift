@@ -18,7 +18,7 @@ struct ZenzInputTextGenerator {
             return ""
         }
         // [Hazkey Community Patch]
-        // jinen (Qwen3) 系は条件トークン (U+EE03からU+EE06) を学習していないため条件付きモードを調整してからプロンプトを作る
+        // jinen (Qwen3) 系は条件トークン (U+EE03からU+EE06) を学習していないため条件付きモードを調整してからプロンプトを作成する
         let effectiveConfig = context.isJinenModel
             ? ZenzCandidateEvaluator.jinenAdjustedMode(versionDependentConfig)
             : versionDependentConfig
@@ -52,7 +52,7 @@ struct ZenzInputTextGenerator {
         // jinen (Qwen3) 系はBOSを付けずに学習されているため符号化時にBOSを付けない
         var promptTokens = context.encode(prompt, addBOS: !context.isJinenModel, addEOS: false)
         // [Hazkey Community Patch]
-        // addBOS=falseでトークン化が失敗し空配列になった場合は推論を行わずに終了する
+        // BOSを付けないトークン化が失敗して空配列になった場合は推論を行わずに終了する
         guard !promptTokens.isEmpty else {
             return ""
         }

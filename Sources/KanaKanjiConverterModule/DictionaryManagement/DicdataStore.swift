@@ -12,22 +12,24 @@ import SwiftUtils
 
 /// 読み取り専用の補助辞書の定義
 ///
-/// 置き場はloudsだけを持ち、連接コスト表と意味ID表はシステム辞書のものを共有する
+/// 置き場はloudsのみを持ち、連接コスト表と意味ID表はシステム辞書のものを共有する
 ///
 /// 置き場のloudsにある文字ID表はビルド時に用いたシステム辞書のものと同一内容を照合用に置く
 ///
-/// 一致しなければその提供元だけを無効化する
+/// 一致しなければその提供元のみを無効化する
+///
+/// - Note: [Hazkey Community Patch]
 public struct SupplementalDictionarySource: Sendable, Equatable {
     /// 問い合わせ先の区別に用いる安定したID
     ///
-    /// 小文字英数字と下線と短横線だけを使える
+    /// 小文字英数字と下線と短横線のみを使用できる
     public let id: String
     /// 補助辞書の置き場
     ///
     /// nilの場合は辞書が無いものとして扱う
     public let directoryURL: URL?
 
-    /// 補助辞書の提供元を作る
+    /// 補助辞書の提供元を作成する
     ///
     /// - Parameters:
     ///   - id: 問い合わせ先の区別に用いる安定したID
@@ -39,6 +41,8 @@ public struct SupplementalDictionarySource: Sendable, Equatable {
 }
 
 /// 補助辞書の指定が正しくない場合のエラー
+///
+/// - Note: [Hazkey Community Patch]
 public enum SupplementalDictionaryConfigurationError: Error, Equatable, Sendable {
     /// 提供元の一覧が空の場合
     case emptySources
@@ -46,7 +50,7 @@ public enum SupplementalDictionaryConfigurationError: Error, Equatable, Sendable
     ///
     /// 関連値は重複したID
     case duplicateID(String)
-    /// IDに使えない文字が含まれる場合
+    /// IDに使用できない文字が含まれる場合
     ///
     /// 関連値は不正なID
     case invalidID(String)
@@ -57,13 +61,15 @@ public final class DicdataStore {
     ///
     /// 空の一覧やIDの重複や不正なIDは構築時のエラーで拒否する
     ///
-    /// 各提供元は個別に検証され、失敗した提供元だけが無効化される
+    /// 各提供元は個別に検証され、失敗した提供元のみが無効化される
     ///
     /// - Parameters:
     ///   - dictionaryURL: システム辞書の置き場
     ///   - supplementalDictionaries: 登録する補助辞書の提供元の一覧
     ///   - preloadDictionary: システム辞書を先読みする場合はtrue
     /// - Throws: 空や重複や不正IDの場合は辞書設定のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     public convenience init(
         dictionaryURL: URL,
         supplementalDictionaries: [SupplementalDictionarySource],
@@ -88,7 +94,7 @@ public final class DicdataStore {
         )
     }
 
-    /// 旧来の単一辞書の指定を1件の提供元として扱って辞書を作る
+    /// 旧来の単一辞書の指定を1件の提供元として扱って辞書を作成する
     ///
     /// 旧来の呼び出しはIDがlegacyの単一の提供元として扱う
     ///
@@ -96,6 +102,8 @@ public final class DicdataStore {
     ///   - dictionaryURL: システム辞書の置き場
     ///   - supplementalDictionaryURL: 補助辞書の置き場、無い場合はnil
     ///   - preloadDictionary: システム辞書を先読みする場合はtrue
+    ///
+    /// - Note: [Hazkey Community Patch]
     public convenience init(dictionaryURL: URL, supplementalDictionaryURL: URL? = nil, preloadDictionary: Bool = false) {
         self.init(
             dictionaryURL: dictionaryURL,
@@ -107,12 +115,14 @@ public final class DicdataStore {
         )
     }
 
-    /// 検証済みの提供元から辞書の実体を作る内部用の初期化
+    /// 検証済みの提供元から辞書の実体を作成する内部用の初期化
     ///
     /// - Parameters:
     ///   - dictionaryURL: システム辞書の置き場
     ///   - validatedSupplementalSources: 検証済みの補助辞書の提供元の一覧
     ///   - preloadDictionary: システム辞書を先読みする場合はtrue
+    ///
+    /// - Note: [Hazkey Community Patch]
     private init(dictionaryURL: URL, validatedSupplementalSources: [ValidatedSupplementalSource], preloadDictionary: Bool) {
         self.dictionaryURL = dictionaryURL
         self.supplementalSources = validatedSupplementalSources
@@ -143,10 +153,12 @@ public final class DicdataStore {
     private let dictionaryURL: URL
 
     /// 検証済みの補助辞書の提供元
+    ///
+    /// - Note: [Hazkey Community Patch]
     struct ValidatedSupplementalSource {
         /// 問い合わせ先の区別に用いる安定したID
         let id: String
-        /// 検証を通過した場合だけ置き場を持つ
+        /// 検証を通過した場合のみ置き場を持つ
         ///
         /// 検証に失敗した提供元は置き場がnilになり利用対象から外れる
         let directoryURL: URL?
@@ -160,16 +172,24 @@ public final class DicdataStore {
     /// 構築時に固定される提供元の一覧
     ///
     /// 実行時の有効無効は状態側のID別フラグで切り替え、この一覧自体は変えない
+    ///
+    /// - Note: [Hazkey Community Patch]
     private let supplementalSources: [ValidatedSupplementalSource]
     /// IDから提供元の一覧位置を引く索引
+    ///
+    /// - Note: [Hazkey Community Patch]
     private let supplementalSourceIndexByID: [String: Int]
 
     /// 旧来の単一辞書用の提供元が名乗るID
+    ///
+    /// - Note: [Hazkey Community Patch]
     static let legacySupplementalSourceID = "legacy"
 
     /// 先頭の補助辞書が利用可能な場合にtrueを返す
     ///
-    /// 旧来の単一辞書用の互換窓口が辞書の有無を調べるために使う
+    /// 旧来の単一辞書用の互換窓口が辞書の有無を調べるために使用する
+    ///
+    /// - Note: [Hazkey Community Patch]
     public var hasSupplementalDictionary: Bool {
         self.supplementalSources.first?.isUsable ?? false
     }
@@ -180,49 +200,47 @@ public final class DicdataStore {
     ///
     /// - Parameter id: 補助辞書のID
     /// - Returns: 利用可能な場合はtrue
+    ///
+    /// - Note: [Hazkey Community Patch]
     public func isSupplementalDictionaryAvailable(for id: String) -> Bool {
         self.supplementalSourceIndexByID[id].map { self.supplementalSources[$0].isUsable } ?? false
     }
 
-    /// IDに使える文字だけが含まれる場合にtrueを返す
+    /// IDに使用できる文字のみが含まれる場合にtrueを返す
     ///
     /// 空のIDは受け付けない
     ///
     /// - Parameter id: 調べるID
-    /// - Returns: 小文字英数字と下線と短横線だけの場合はtrue
+    /// - Returns: 小文字英数字と下線と短横線のみの場合はtrue
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func isValidSupplementalSourceID(_ id: String) -> Bool {
         !id.isEmpty && id.unicodeScalars.allSatisfy {
             ("a" ... "z").contains($0) || ("0" ... "9").contains($0) || $0 == "_" || $0 == "-"
         }
     }
 
-    /// 補助辞書の問い合わせ先頭に付く目印
+    /// 補助辞書の問い合わせの先頭に付く目印
     ///
-    /// 補助辞書の問い合わせはsupplementalに提供元のIDと辞書内の識別子を続けた形になる
+    /// 補助辞書の問い合わせはsupplemental:に提供元のIDと辞書内の識別子を続けた形になる
+    ///
+    /// - Note: [Hazkey Community Patch]
     static let supplementalQueryPrefix = "supplemental:"
 
-    /// 補助辞書の問い合わせを作る
+    /// 補助辞書の問い合わせを作成する
     ///
-    /// 作った文字列はloudsesとloudstxtsの受け渡しの鍵にもそのまま用いる
+    /// 作成した文字列はloudsesとloudstxtsの受け渡しの鍵にもそのまま用いる
     ///
     /// 同じ先頭文字でも辞書ごとにノード番号の意味が異なるため、鍵は提供元ごとに分ける
     ///
     /// - Parameters:
     ///   - identifier: 辞書内の識別子 (通常は先頭1文字)
     ///   - sourceID: 補助辞書のID
-    /// - Returns: supplementalに提供元のIDと識別子を続けた問い合わせ
+    /// - Returns: supplemental:に提供元のIDと識別子を続けた問い合わせ
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func supplementalQuery(_ identifier: some StringProtocol, sourceID: String) -> String {
         Self.supplementalQueryPrefix + sourceID + ":" + identifier
-    }
-
-    /// 旧来の単一辞書用の問い合わせを作る互換窓口
-    ///
-    /// IDがlegacyの提供元への問い合わせとして作る
-    ///
-    /// - Parameter identifier: 辞書内の識別子 (通常は先頭1文字)
-    /// - Returns: 旧来IDでの補助辞書の問い合わせ
-    static func supplementalQuery(_ identifier: some StringProtocol) -> String {
-        Self.supplementalQuery(identifier, sourceID: Self.legacySupplementalSourceID)
     }
 
     /// 指定した提供元が検証済みで実行時にも有効な場合にtrueを返す
@@ -231,18 +249,22 @@ public final class DicdataStore {
     ///   - source: 検証済みの補助辞書の提供元
     ///   - state: 実行時の有効無効を持つ辞書の状態
     /// - Returns: 利用可能な場合はtrue
+    ///
+    /// - Note: [Hazkey Community Patch]
     private func supplementalSourceIsUsable(_ source: ValidatedSupplementalSource, state: DicdataStoreState) -> Bool {
         source.isUsable && state.isSupplementalDictionaryEnabled(source.id)
     }
 
-    /// 補助辞書の問い合わせを利用可能な提供元の置き場と辞書内の識別子へ解く
+    /// 補助辞書の問い合わせから利用可能な提供元の置き場と辞書内の識別子を取り出す
     ///
-    /// 未知のIDや検証失敗や無効化中のいずれかであればnilを返す
+    /// 未知のID、検証失敗、無効化中のいずれかの場合はnilを返す
     ///
     /// - Parameters:
     ///   - query: 補助辞書の問い合わせ
     ///   - state: 実行時の有効無効を持つ辞書の状態
     /// - Returns: 提供元のIDと置き場と辞書内の識別子、利用できない場合はnil
+    ///
+    /// - Note: [Hazkey Community Patch]
     private func usableSupplementalTarget(of query: String, state: DicdataStoreState) -> (sourceID: String, directoryURL: URL, identifier: String)? {
         let body = query.dropFirst(Self.supplementalQueryPrefix.count)
         guard let separator = body.firstIndex(of: ":"),
@@ -287,12 +309,14 @@ public final class DicdataStore {
     ///
     /// 一致しないまま引くと、同じノード番号が別の文字列を指すため無関係な語が出る
     ///
-    /// 検証に落ちた提供元は置き場をnilにしてその提供元だけを無効化する
+    /// 検証に落ちた提供元は置き場をnilにしてその提供元のみを無効化する
     ///
     /// - Parameters:
     ///   - sources: 登録する補助辞書の提供元の一覧
     ///   - systemDictionaryURL: システム辞書の置き場
     /// - Returns: 検証済みの補助辞書の提供元の一覧
+    ///
+    /// - Note: [Hazkey Community Patch]
     private static func validateSupplementalSources(
         _ sources: [SupplementalDictionarySource],
         systemDictionaryURL: URL
@@ -352,9 +376,11 @@ public final class DicdataStore {
         }
     }
 
-    /// 登録した補助辞書のID一覧を持った辞書の状態を作る
+    /// 登録した補助辞書のID一覧を持った辞書の状態を作成する
     ///
     /// - Returns: 辞書引きに渡す辞書の状態
+    ///
+    /// - Note: [Hazkey Community Patch]
     package func prepareState() -> DicdataStoreState {
         .init(dictionaryURL: self.dictionaryURL, supplementalSourceIDs: self.supplementalSources.map(\.id))
     }
@@ -398,6 +424,7 @@ public final class DicdataStore {
     }
 
     func loadLOUDS(query: String, state: DicdataStoreState) -> LOUDS? {
+        // [Hazkey Community Patch]
         if query.hasPrefix(Self.supplementalQueryPrefix) {
             guard let target = self.usableSupplementalTarget(of: query, state: state) else {
                 return nil
@@ -439,6 +466,7 @@ public final class DicdataStore {
                 debug("Error: ユーザショートカット辞書のloudsファイルの読み込みに失敗しましたが、このエラーは深刻ではありません。")
             }
         }
+        // [Hazkey Community Patch]
         if query == "memory" {
             if state.memoryHasLoaded {
                 return state.memoryLOUDS
@@ -595,6 +623,7 @@ public final class DicdataStore {
             )
             generator.register(typoCorrectionGenerator)
         }
+        // [Hazkey Community Patch]
         let usableSupplementalSourceIDs = self.supplementalSources.filter {
             self.supplementalSourceIsUsable($0, state: state)
         }.map(\.id)
@@ -608,6 +637,7 @@ public final class DicdataStore {
                 continue
             }
             let charIDs = characters.map(self.character2charId(_:))
+            // [Hazkey Community Patch]
             var keys: [String] = [String(firstCharacter), "user"]
             if useMemory {
                 keys.append("memory")
@@ -637,7 +667,7 @@ public final class DicdataStore {
             for (offset, dicdata) in result.dicdata {
                 // [Hazkey Community Patch]
                 // 一時学習の木は0始まりの終端位置 (語の長さ - 1) をキーに返すため、動的ユーザ辞書と同じ語の長さへ直す
-                // 終端位置のままだと、差分変換で最後に打った文字で終わる語が末尾の絞り込み (minCount) で落ちていた
+                // 終端位置のままだと、差分変換で最後に打った文字で終わる語が末尾の絞り込み (最短の一致文字数) で落ちていた
                 let depth = offset + 1
                 for data in dicdata {
                     if info.penalty.isZero {
@@ -658,7 +688,8 @@ public final class DicdataStore {
                 let dynamicUserDictResult = self.getMatchDynamicUserDict(katakanaString, state: state)
                 updated = updated || !dynamicUserDictResult.isEmpty
                 // 辞書の前方一致が途切れた先まで読みが続く単語がある場合、探索を打ち切らない
-                // [Hazkey Community Patch] 全件を走査せず索引で判定する
+                // [Hazkey Community Patch]
+                // 全件を走査せず索引で判定する
                 if state.dynamicUserDictionaryIndex.hasLongerReading(withPrefix: katakanaString) {
                     updated = true
                     availableMaxIndex = max(availableMaxIndex, characters.endIndex - 1)
@@ -740,6 +771,7 @@ public final class DicdataStore {
         // Group indices by shard
         let dict = [Int: [Int]].init(grouping: indices, by: { $0 >> DictionaryBuilder.shardShift })
         var data: [DicdataElement] = []
+        // [Hazkey Community Patch]
         if identifier.hasPrefix(Self.supplementalQueryPrefix) {
             guard let target = self.usableSupplementalTarget(of: identifier, state: state) else {
                 return []
@@ -1010,6 +1042,7 @@ public final class DicdataStore {
             result.append(contentsOf: self.getDicdataFromLoudstxt3(identifier: "memory", indices: Set(consume memoryDictIndices), state: state))
             result.append(contentsOf: state.learningMemoryManager.temporaryPrefixMatch(charIDs: charIDs))
         }
+        // [Hazkey Community Patch]
         for source in self.supplementalSources where self.supplementalSourceIsUsable(source, state: state) {
             let supplementalQuery = Self.supplementalQuery(first, sourceID: source.id)
             var supplementalIndices = self.startingFromPrefixSearch(query: supplementalQuery, charIDs: charIDs, depth: depth, maxCount: maxCount, state: state)
@@ -1239,7 +1272,8 @@ public final class DicdataStore {
 
     /// 動的ユーザ辞書からrubyに等しい語を返す。
     ///
-    /// [Hazkey Community Patch] 全件を走査せず索引で引く
+    /// - Note: [Hazkey Community Patch]
+    ///   全件を走査せず索引で引く
     func getMatchDynamicUserDict(_ ruby: some StringProtocol, state: DicdataStoreState) -> [DicdataElement] {
         Self.dynamicUserDictElements(state.dynamicUserDictionaryIndex.exactMatchIndices(ruby), state: state)
     }
@@ -1258,32 +1292,35 @@ public final class DicdataStore {
     // [Hazkey Community Patch]
     /// 動的ユーザ辞書のいずれかの読みと先頭から一致する最長の文字数を返す
     ///
-    /// 辞書探索の打ち切り判定で、動的ユーザ辞書の語へ続く経路を到達可能として扱うために使う
+    /// 辞書探索の打ち切り判定で、動的ユーザ辞書の語へ続く経路を到達可能として扱うために使用する
     ///
     /// - Parameters:
-    ///   - characters: 探索中の読み。ひらがなはカタカナとして比較する
+    ///   - characters: 探索中の読み (ひらがなはカタカナとして比較する)
     ///   - state: 辞書の状態
-    /// - Returns: 一致した文字数。一致する読みが無い場合は0
+    /// - Returns: 一致した文字数 (一致する読みが無い場合は0)
     func longestDynamicUserDictPrefixMatchCount(_ characters: [Character], state: DicdataStoreState) -> Int {
-        // 文字列全体ではなく1文字ずつカタカナにする (結合文字を含む読みで結果が変わらないように)
+        // 文字列全体ではなく1文字ずつカタカナにする (結合文字を含む読みでの結果の変化を防ぐ)
         state.dynamicUserDictionaryIndex.longestPrefixMatchCount(characters.lazy.map { $0.toKatakana() })
     }
 
     /// 動的ユーザ辞書からrubyに先頭一致する語を返す。
     ///
-    /// [Hazkey Community Patch] 全件を走査せず索引で引く
+    /// - Note: [Hazkey Community Patch]
+    ///   全件を走査せず索引で引く
     func getPrefixMatchDynamicUserDict(_ ruby: some StringProtocol, state: DicdataStoreState) -> [DicdataElement] {
         Self.dynamicUserDictElements(state.dynamicUserDictionaryIndex.prefixMatchIndices(ruby), state: state)
     }
 
     /// 動的ユーザ辞書から複数の読みのいずれかに先頭一致する語を返す
     ///
-    /// 複数の読みに一致する語も1回だけ返す
+    /// 複数の読みに一致する語も1回のみ返す
     ///
     /// - Parameters:
     ///   - rubies: 先頭一致で探す読みの一覧
     ///   - state: 辞書の状態
     /// - Returns: 先頭一致した動的ユーザ辞書の語の一覧
+    ///
+    /// - Note: [Hazkey Community Patch]
     func getPrefixMatchDynamicUserDict(anyOf rubies: [some StringProtocol], state: DicdataStoreState) -> [DicdataElement] {
         Self.dynamicUserDictElements(state.dynamicUserDictionaryIndex.prefixMatchIndices(anyOf: rubies), state: state)
     }

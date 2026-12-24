@@ -1,15 +1,17 @@
+// [Hazkey Community Patch]
 import Foundation
 
 extension String {
-    /// NFKC 正規化した文字列
+    /// NFKC正規化した文字列
     ///
-    /// Linux の Foundation の `precomposedStringWithCompatibilityMapping` は、半角カナと濁点・半濁点 (ｶﾞ など) を合成せずに返す
+    /// LinuxのFoundationのprecomposedStringWithCompatibilityMappingは、半角カナと濁点・半濁点 (ｶﾞ等) を合成せずに返す
     ///
-    /// NFKD の後に正準合成すると、Unicode の NFKC と同じ結果になる
+    /// NFKDの後に正準合成すると、UnicodeのNFKCと同じ結果になる
     ///
-    /// NFKC で変化しない文字だけの文字列は、Foundation の正規化を呼ばずにそのまま返す
+    /// NFKCで変化しない文字のみからなる文字列は、Foundationの正規化を呼ばずにそのまま返す
     ///
-    /// - Note: [Hazkey Community Patch] Jinen の正規化と制約照合で共通に使う
+    /// - Note: [Hazkey Community Patch]
+    ///   Jinenの正規化と制約照合で共通に使用する
     var hazkeyNFKC: String {
         if self.unicodeScalars.allSatisfy(Self.isNFKCStableScalar) {
             return self
@@ -17,14 +19,14 @@ extension String {
         return self.decomposedStringWithCompatibilityMapping.precomposedStringWithCanonicalMapping
     }
 
-    /// 単独でも、他の対象文字と並べても NFKC で変化しない文字かを返す
+    /// 単独でも、他の対象文字と並べてもNFKCで変化しない文字かを返す
     ///
-    /// 対象は NFKC_Quick_Check が Yes で結合クラスが0の文字に限る (Unicode 18.0 までの UCD で確認)
+    /// 対象はNFKC_Quick_CheckがYesで結合クラスが0の文字に限る (Unicode 18.0までのUCDで確認)
     ///
-    /// 全角空白・゛・゜・ゟ・ヿ・半角カナ・全角英数・康熙部首・CJK 互換漢字などは NFKC で変化するため対象外にする
+    /// 全角空白・゛・゜・ゟ・ヿ・半角カナ・全角英数・康熙部首・CJK互換漢字等はNFKCで変化するため対象外にする
     ///
     /// - Parameter scalar: 判定する文字
-    /// - Returns: 変化しない文字なら true
+    /// - Returns: 変化しない文字ならtrue
     static func isNFKCStableScalar(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.value {
         case 0x0000 ... 0x007F,

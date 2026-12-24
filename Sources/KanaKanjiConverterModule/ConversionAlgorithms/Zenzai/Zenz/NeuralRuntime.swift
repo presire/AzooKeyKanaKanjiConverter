@@ -6,8 +6,8 @@ import Darwin
 typealias NeuralToken = Int32
 
 // [Hazkey Community Patch]
-// Linux/Windowsではllama.cppを直接呼び出すため、CZenzBackendを使うランタイム層をビルドしない (Package.swift参照)。
-// NeuralTokenはllama_tokenと同じInt32で、Zenzai関連のファイルが共通の型として使う。
+// Linux/Windowsではllama.cppを直接呼び出すため、CZenzBackendを使用するランタイム層をビルドしない (Package.swift参照)
+// NeuralTokenはllama_tokenと同じInt32で、Zenzai関連のファイルが共通の型として使用する
 #if !HazkeyDirectLlama
 
 #if (Zenzai || ZenzaiCPU) && AZKZenzFramework

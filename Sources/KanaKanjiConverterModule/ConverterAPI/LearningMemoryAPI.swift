@@ -1,5 +1,6 @@
 public import Foundation
 
+// [Hazkey Community Patch]
 /// 永続化済み学習メモリの1行
 public struct LearningMemoryEntry: Sendable, Hashable {
     /// 学習した語の辞書要素
@@ -11,7 +12,7 @@ public struct LearningMemoryEntry: Sendable, Hashable {
     /// 最終更新日時
     public let lastUpdated: Date
 
-    /// 永続化済み学習メモリの1行を作る
+    /// 永続化済み学習メモリの1行を作成する
     ///
     /// - Parameters:
     ///   - data: 学習した語の辞書要素
@@ -35,7 +36,7 @@ public struct LearningMemoryPage: Sendable {
     /// 次のページの開始位置 (最終ページの場合はnil)
     public let nextOffset: Int?
 
-    /// 永続化済み学習メモリのページを作る
+    /// 永続化済み学習メモリのページを作成する
     ///
     /// - Parameters:
     ///   - entries: 取得したエントリの一覧
@@ -50,8 +51,8 @@ public struct LearningMemoryPage: Sendable {
 
 /// 永続化済み学習メモリの1行を一意に識別するキー
 ///
-/// 同じ (読み,表記) でも接続ID (lcid/rcid) が異なる行は別エントリとして保存されるため、
-/// 削除やアノテーションを同一の照会結果から導けるよう接続IDまで含める
+/// 同じ読みと表記でも左右の接続IDが異なる行は別エントリとして保存されるため、
+/// 削除やアノテーションを同じ照会結果から導くために接続IDまで含める
 public struct PersistedLearningMemoryKey: Sendable, Hashable {
     /// エントリの読み
     public let reading: String
@@ -62,7 +63,7 @@ public struct PersistedLearningMemoryKey: Sendable, Hashable {
     /// 右接続ID
     public let rcid: Int
 
-    /// 永続化済み学習メモリの1行を一意に識別するキーを作る
+    /// 永続化済み学習メモリの1行を一意に識別するキーを作成する
     ///
     /// - Parameters:
     ///   - reading: エントリの読み
@@ -106,7 +107,7 @@ struct LearningMemoryKey: Hashable, Sendable {
     /// 右接続ID
     let rcid: Int
 
-    /// 指定した辞書要素と読みと表記と接続IDが全て一致するかどうかを示す
+    /// 指定した辞書要素が読みと表記と接続IDの全てに一致するかを示す
     ///
     /// - Parameter element: 照合対象の辞書要素
     /// - Returns: 全て一致する場合のみtrue

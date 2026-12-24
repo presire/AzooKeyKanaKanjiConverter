@@ -4,10 +4,10 @@ import Foundation
 import XCTest
 
 // [Hazkey Community Patch]
-// 動的ユーザ辞書を入れ替えたとき、入力中のセッションが前の辞書で作ったラティスを再利用しないことの回帰テスト
+// 動的ユーザ辞書を入れ替えた時、入力中のセッションが前の辞書で作成したラティスを再利用しないことの回帰テスト
 /// 動的ユーザ辞書の入れ替えを入力中のセッションへ反映する回帰テストをまとめる
 final class HazkeyDynamicUserDictionaryReimportTests: XCTestCase {
-    /// 検証用の変換要求を作る
+    /// 検証用の変換要求を作成する
     ///
     /// 学習・誤字訂正・Zenzaiの影響を除く
     ///

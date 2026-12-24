@@ -5,13 +5,15 @@ import SwiftUtils
 // [Hazkey Community Patch]
 /// 同じ位置から始まるノードの、接続の比較に必要な値を並べた表
 ///
-/// 接続の大半は評価値の比較で捨てられるため、ノードの参照カウントを操作せずに比較できるようにする
+/// 接続の大半は評価値の比較で捨てられるため、ノードの参照カウントを操作せずに比較する
 ///
-/// 表の作成後は、ノードの `prevs` の先頭と `bestValues` を同時に更新すること
+/// 表の作成後は、ノードの最良の経路と最良の評価値の表を同時に更新すること
 private final class SingleBestTargets {
     let nodes: [LatticeNode]
     let lcids: UnsafeMutableBufferPointer<Int>
-    /// 各ノードの `prevs` の先頭の評価値。`prevs` が空のノードはNaN (どの値との比較も偽になる)
+    /// 各ノードの最良の経路の評価値
+    ///
+    /// そのノードへ至る経路が無い場合はNaN (どの値との比較も偽になる)
     let bestValues: UnsafeMutableBufferPointer<PValue>
 
     init(_ nodes: [LatticeNode]) {
@@ -63,8 +65,8 @@ extension Kana2Kanji {
     // [Hazkey Community Patch]
     /// ラティス制約照合で使用する実効制約バイト列を構築する
     ///
-    /// Jinenの未固定制約照合が有効な場合、先頭のfixedPrefix区間は生UTF-8のまま保持し、
-    /// fixedPrefixより後ろのモデル制約区間だけをNFKC正規化バイト列へ変換する
+    /// Jinenの未固定制約照合が有効な場合、先頭の固定表記の区間は生UTF-8のまま保持し、
+    /// 固定表記より後ろのモデル制約区間のみをNFKC正規化バイト列へ変換する
     ///
     /// - Parameters:
     ///   - constraint: 照合対象のPrefixConstraint
@@ -89,9 +91,9 @@ extension Kana2Kanji {
     // [Hazkey Community Patch]
     /// JinenのNFKC制約照合時にノード表記を比較用バイト列へ変換する
     ///
-    /// fixedPrefix区間内に収まる部分は生UTF-8のまま返し、fixedPrefixより後ろの部分だけをNFKC正規化する
+    /// 固定表記の区間内に収まる部分は生UTF-8のまま返し、固定表記より後ろの部分のみをNFKC正規化する
     ///
-    /// ノードがfixedPrefixの境界をまたぐ場合は、境界の手前を生UTF-8、後ろをNFKCとして連結する
+    /// ノードが固定表記の境界をまたぐ場合は、境界の手前を生UTF-8、後ろをNFKCとして連結する
     ///
     /// - Parameters:
     ///   - prevTotal: 直前ノードまでの比較空間における累積バイト数
@@ -123,7 +125,7 @@ extension Kana2Kanji {
     }
 
     // [Hazkey Community Patch]
-    /// JinenのNFKC制約照合で使う比較用セグメントを呼び出し単位で保持するキャッシュ
+    /// JinenのNFKC制約照合で使用する比較用セグメントを呼び出し単位で保持するキャッシュ
     ///
     /// 同じラティスでも経路ごとに直前までの比較バイト数が異なるため、ノード単体ではなく
     /// ノードと分割位置の組でセグメントを再利用する
@@ -132,7 +134,7 @@ extension Kana2Kanji {
     struct JinenComparisonSegmentCache {
         /// 分割セグメントのキー
         ///
-        /// 同じノードでもfixedPrefixの境界で切り取る位置が異なれば別のセグメントになる
+        /// 同じノードでも固定表記の境界で切り取る位置が異なれば別のセグメントになる
         private struct SplitKey: Hashable {
             /// 対象ノードの識別子
             let nodeID: ObjectIdentifier
@@ -144,16 +146,16 @@ extension Kana2Kanji {
         ///
         /// 全体セグメントと分割セグメントの両方を格納する
         ///
-        /// 分割セグメントの登録は preparedFullSegmentStorage による全体セグメント用の容量確保より先に起きる場合がある
+        /// 分割セグメントの登録は、全体セグメント用の容量確保より先に起きる場合がある
         ///
-        /// Zenz経路は全体セグメントも分割セグメントも書かないため、キャッシュ生成だけではヒープ確保を発生させない
+        /// Zenz経路は全体セグメントも分割セグメントも書き込まないため、キャッシュ生成のみではヒープ確保は発生しない
         ///
-        /// ヒット時は範囲を取り出すだけでヒープ確保と配列の参照カウント操作を発生させない
+        /// ヒット時は範囲を取り出すのみで、ヒープ確保と配列の参照カウント操作は発生しない
         private var storage: [UInt8] = []
 
         /// ノード識別子から全体セグメント範囲を引く呼び出し単位の表
         ///
-        /// 標準の辞書はハッシュ計算とバケット管理の分だけ引き当てが重く、同じ変換呼び出しで
+        /// 標準の辞書はハッシュ計算とバケット管理の分、引き当てが重く、同じ変換呼び出しで
         /// 何万回も引かれるため、識別子をそのまま索引にできる開番地法の表を自前で持つ
         private var fullRangeTable = NodeRangeTable()
 
@@ -161,7 +163,7 @@ extension Kana2Kanji {
         ///
         /// Swiftの文字列等値判定は正準等価な表記を同じとみなすため、表記の生UTF-8バイト列をキーにする
         ///
-        /// まず fullRangeTable を引き、外れた場合だけ生UTF-8バイト列をキーにこの表を引く
+        /// まずノード識別子の表を引き、外れた場合のみ生UTF-8バイト列をキーにこの表を引く
         ///
         /// 容量は最初の全体セグメント登録まで確保しない
         private var fullRangeByRawUTF8: [[UInt8]: Range<Int>] = [:]
@@ -179,12 +181,12 @@ extension Kana2Kanji {
         /// 標準の辞書と同じ識別子キーでも、呼び出しごとに捨てる表ではハッシュの汎用処理が
         /// そのまま費用になるため、識別子のビット列を直接索引へ写す表を持つ
         ///
-        /// 表は最初の登録まで配列を確保せず、Zenz経路では生成するだけでヒープを使わない
+        /// 表は最初の登録まで配列を確保せず、Zenz経路では生成するのみではヒープを使用しない
         private struct NodeRangeTable {
             /// 格納済みのノード識別子で、0を空きスロットの番人にする
             private var keys: [UInt] = []
 
-            /// keysと同じ位置に並ぶセグメント範囲
+            /// キーの配列と同じ位置に並ぶセグメント範囲
             private var ranges: [Range<Int>] = []
 
             /// 格納済みの件数
@@ -195,9 +197,9 @@ extension Kana2Kanji {
 
             /// キーを容量内の開始スロットへ写す
             ///
-            /// 容量は2の冪なので、64ビットの黄金比乗算の上位ビットだけで一様な索引になる
+            /// 容量は2の冪なので、64ビットの黄金比乗算の上位ビットのみで一様な索引になる
             ///
-            /// 乗算とシフトの前に UInt64 へ広げるため、UInt が32ビットの環境 (Android armv7 など) でも桁あふれしない
+            /// 乗算とシフトの前にUInt64へ広げるため、UIntが32ビットの環境 (Android armv7等) でも桁あふれしない
             ///
             /// - Parameters:
             ///   - key: 写像するノード識別子
@@ -255,7 +257,7 @@ extension Kana2Kanji {
 
             /// 空きスロットが見つかるまで線形に探して書き込む
             ///
-            /// 書き込みの前に件数が容量の半分未満であるため空きスロットは必ず存在する
+            /// 書き込み前の件数は容量の半分未満のため、空きスロットは必ず存在する
             ///
             /// - Parameters:
             ///   - range: 登録するセグメント範囲
@@ -300,13 +302,13 @@ extension Kana2Kanji {
 
         /// 指定ノードの比較用セグメント範囲を返す
         ///
-        /// ノード全体がfixedPrefixの外にある場合はNFKC適用後のセグメントを返す
+        /// ノード全体が固定表記の外にある場合はNFKC適用後のセグメントを返す
         ///
-        /// prevTotalと生UTF-8バイト数の和がfixedByteCount以下になる場合はnilを返し、呼び出し側に生UTF-8の直接照合を委ねる
+        /// 直前までの累積長と生UTF-8バイト数の和が固定区間のバイト数以下になる場合はnilを返し、呼び出し側に生UTF-8の直接照合を委ねる
         ///
-        /// ノードがfixedPrefixの境界をまたぐ場合は境界の手前を生UTF-8、後ろをNFKCにしたセグメントを返す
+        /// ノードが固定表記の境界をまたぐ場合は境界の手前を生UTF-8、後ろをNFKCにしたセグメントを返す
         ///
-        /// 境界が文字の内側を切る場合は生バイトのまま保持し、境界をまたいで文字を合成しない (normalizedComparisonSegment と同じ規則)
+        /// 境界が文字の内側を切る場合は生バイトのまま保持し、境界をまたいで文字を合成しない (ノード表記の比較用バイト列への変換と同じ規則)
         ///
         /// - Parameters:
         ///   - node: 比較対象のラティスノード
@@ -363,7 +365,7 @@ extension Kana2Kanji {
 
         /// 全体セグメント範囲の表に指定ノードが登録済みかを返す
         ///
-        /// 表から引けないノードは生UTF-8バイト列の表からの引き当てへ進むため、表の保持を直接確かめられるようにする
+        /// 表から引けないノードは生UTF-8バイト列の表からの引き当てへ進むため、表の保持を直接確認するために用意する
         ///
         /// - Parameter node: 対象のラティスノード
         /// - Returns: 全体セグメント範囲を保持していればtrue
@@ -373,7 +375,7 @@ extension Kana2Kanji {
 
         /// 格納範囲に対応するセグメントのバイト列を返す
         ///
-        /// - Parameter range: segmentRangeで取得した格納範囲
+        /// - Parameter range: 比較用セグメント範囲として取得した格納範囲
         /// - Returns: セグメントのバイト列
         func bytes(in range: Range<Int>) -> ArraySlice<UInt8> {
             self.storage[range]
@@ -382,7 +384,7 @@ extension Kana2Kanji {
 
     /// 制約と候補の一致バイト数と累積バイト数を計算する
     ///
-    /// Zenz経路は生UTF-8のまま照合し、Jinen経路だけが比較用セグメントを使う
+    /// Zenz経路は生UTF-8のまま照合し、Jinen経路のみが比較用セグメントを使用する
     ///
     /// Jinen経路のセグメントは呼び出し単位のキャッシュから取得し、同じノードと同じ境界の再計算を避ける
     ///
@@ -395,6 +397,8 @@ extension Kana2Kanji {
     ///   - fixedByteCount: 先頭の生UTF-8固定区間のバイト数
     ///   - segmentCache: 比較用セグメントの呼び出し単位キャッシュ
     /// - Returns: 一致バイト数と累積バイト数
+    ///
+    /// - Note: [Hazkey Community Patch]
     private func computeMatchedAndTotalLength(
         prev: borrowing RegisteredNode?,
         currentWord: borrowing String,
@@ -424,14 +428,14 @@ extension Kana2Kanji {
         }
         // [Hazkey Community Patch]
         // 一致数が制約長へ達し累積も固定区間を越えた後は、後続バイトの比較で一致数は増えない
-        // 一致判定と終端判定も変わらないため、セグメントを作らずに素通しする
+        // 一致判定と終端判定も変わらないため、セグメントを作成せずに素通しする
         // 返す累積長はNFKC後の正確な長さではなく生UTF-8バイト数になる
-        // 下流の判定は制約長と固定区間長との比較だけを行い、NFKCは空でない表記を空へ写さないため挙動は変わらない
+        // 下流の判定は制約長と固定区間長との比較のみを行い、NFKCは空でない表記を空へ写さないため挙動は変わらない
         if matched >= constraintBytes.count, previousTotal >= max(fixedByteCount, constraintBytes.count) {
             return (matched, previousTotal + currentNode.data.word.utf8.count)
         }
         // [Hazkey Community Patch]
-        // Jinenの未固定制約はNFKC空間で比較し、fixedPrefix区間だけは生UTF-8を維持する
+        // Jinenの未固定制約はNFKC空間で比較し、固定表記の区間のみは生UTF-8を維持する
         // セグメントは呼び出し単位のキャッシュから取得し、同じノードと同じ境界の再計算を避ける
         if let segmentRange = segmentCache.segmentRange(
             for: currentNode,
@@ -451,7 +455,7 @@ extension Kana2Kanji {
             }
             return (matched, total)
         }
-        // ノード全体がfixedPrefixの内側にある場合は生UTF-8を確保せずに直接照合する
+        // ノード全体が固定表記の内側にある場合は生UTF-8を確保せずに直接照合する
         let rawBytes = currentNode.data.word.utf8
         let total = previousTotal + rawBytes.count
         guard matched == min(previousTotal, constraintBytes.count) else {
@@ -472,11 +476,11 @@ extension Kana2Kanji {
         matched >= min(total, fixedByteCount)
     }
 
-    /// 次のノードを加えたときの一致バイト数と加算バイト数を計算する
+    /// 次のノードを加えた時の一致バイト数と加算バイト数を計算する
     ///
-    /// Zenz経路は生UTF-8のまま照合し、Jinen経路だけが比較用セグメントを使う
+    /// Zenz経路は生UTF-8のまま照合し、Jinen経路のみが比較用セグメントを使用する
     ///
-    /// Jinen経路のセグメントは呼び出し単位のキャッシュから取得し、computeMatchedAndTotalLengthと同じ比較空間を共有する
+    /// Jinen経路のセグメントは呼び出し単位のキャッシュから取得し、一致バイト数と累積バイト数の計算と同じ比較空間を共有する
     ///
     /// - Parameters:
     ///   - matched: 直前ノードまでの一致バイト数
@@ -488,6 +492,8 @@ extension Kana2Kanji {
     ///   - fixedByteCount: 先頭の生UTF-8固定区間のバイト数
     ///   - segmentCache: 比較用セグメントの呼び出し単位キャッシュ
     /// - Returns: 一致バイト数、不一致の有無、加算バイト数
+    ///
+    /// - Note: [Hazkey Community Patch]
     private func extendMatched(
         matched: Int,
         previousTotal: Int,
@@ -517,14 +523,14 @@ extension Kana2Kanji {
         }
         // [Hazkey Community Patch]
         // 一致数が制約長へ達し累積も固定区間を越えた後は、後続バイトの比較で一致数は増えず
-        // 不一致にもならないため、セグメントを作らずに素通しする
+        // 不一致にもならないため、セグメントを作成せずに素通しする
         // 返す加算長はNFKC後の正確な長さではなく生UTF-8バイト数になる
-        // 下流の判定は制約長と固定区間長との比較だけを行い、NFKCは空でない表記を空へ写さないため挙動は変わらない
+        // 下流の判定は制約長と固定区間長との比較のみを行い、NFKCは空でない表記を空へ写さないため挙動は変わらない
         if matched >= constraintBytes.count, previousTotal >= max(fixedByteCount, constraintBytes.count) {
             return (matched, false, nextNode.data.word.utf8.count)
         }
         // [Hazkey Community Patch]
-        // Jinen時はcomputeMatchedAndTotalLengthと同一の比較空間で一致と加算バイト数を算出する
+        // Jinen時は一致バイト数と累積バイト数の計算と同一の比較空間で一致と加算バイト数を算出する
         // セグメントは呼び出し単位のキャッシュから取得し、同じノードと同じ境界の再計算を避ける
         if let segmentRange = segmentCache.segmentRange(
             for: nextNode,
@@ -548,7 +554,7 @@ extension Kana2Kanji {
             }
             return (ci, false, nextLength)
         }
-        // ノード全体がfixedPrefixの内側にある場合は生UTF-8を確保せずに直接照合する
+        // ノード全体が固定表記の内側にある場合は生UTF-8を確保せずに直接照合する
         let rawBytes = nextNode.data.word.utf8
         let nextLength = rawBytes.count
         var ci = matched
@@ -627,20 +633,22 @@ extension Kana2Kanji {
         }
         let fixedByteCount = constraint.fixedPrefix?.byteCount ?? 0
         // [Hazkey Community Patch]
-        // Jinen時はfixedPrefixより後ろの制約だけをNFKC正規化して照合空間を統一し、Zenz時は生UTF-8のまま維持する
+        // Jinen時は固定表記より後ろの制約のみをNFKC正規化して照合空間を統一し、Zenz時は生UTF-8のまま維持する
         let normalizesUnfixedForJinen = constraint.normalizesUnfixedConstraintForJinen
         let constraintBytes = Self.effectiveConstraintBytes(for: constraint, fixedByteCount: fixedByteCount)
         let constraintLength = constraintBytes.count
         // [Hazkey Community Patch]
-        // Jinenの比較用セグメントはこの変換呼び出しの中だけで共有する
+        // Jinenの比較用セグメントはこの変換呼び出しの中のみで共有する
         // 同じノードと同じ境界の再計算を避けつつ、呼び出しをまたぐ状態を持たないため変換結果は変わらない
         var jinenSegmentCache = JinenComparisonSegmentCache()
         // [Hazkey Community Patch]
-        // 学習語の制約免除を外して再試行するとき (ignoreMemoryAndUserDictionary) は学習語にも制約をかける。ユーザ辞書の語は従来どおりモデル由来の制約を免除する (固定表記は掛ける)。
-        // 上流は再試行で全ノードの制約を外しており、同じ学習語が再び選ばれていた。
+        // 学習語の制約免除を外して再試行する場合は学習語にも制約を掛ける
+        // ユーザ辞書の語は従来どおりモデル由来の制約を免除する (固定表記は掛ける)
+        // 上流は再試行で全ノードの制約を外しており、同じ学習語が再び選ばれていた
         let constraintExemptMetadata: DicdataElementMetadata = constraint.ignoreMemoryAndUserDictionary ? [.isFromUserDictionary] : [.isLearned, .isFromUserDictionary]
         // [Hazkey Community Patch]
-        // N_best: 1 の接続先の表。その位置へ最初に接続する時に作成する
+        // 候補数1 (N_best) の場合の接続先の表
+        // その位置へ最初に接続する時に作成する
         var inputTargets = [SingleBestTargets?](repeating: nil, count: inputCount)
         var surfaceTargets = [SingleBestTargets?](repeating: nil, count: surfaceCount)
         // 「i文字目から始まるnodes」に対して
@@ -688,8 +696,8 @@ extension Kana2Kanji {
                         )
                         // [Hazkey Community Patch]
                         // 文末に達した経路は全て登録し、最良候補は呼び出し側 (all_zenzai) が候補の評価値で選ぶ
-                        // 評価値は意味連接のコストを含み、累積値 (totalValue) と順位が入れ替わり得る
-                        // 累積値が最大の1本だけを残すと、ユーザ辞書の語などで N_best: 3 と異なる候補が選ばれていた
+                        // 評価値は意味連接のコストを含み、累積値と順位が入れ替わり得る
+                        // 累積値が最大の1本のみを残すと、ユーザ辞書の語等で候補数3 (N_best) の場合と異なる候補が選ばれていた
                         result.prevs.append(newNode)
                         continue
                     }
@@ -735,7 +743,8 @@ extension Kana2Kanji {
                                 }
                                 let newTotal = matchState.total + nextLength
                                 // [Hazkey Community Patch]
-                                // 末尾ノードでは制約との完全一致を許す。末尾でない経路は厳密なprefixのままにする。
+                                // 末尾ノードでは制約との完全一致を許す
+                                // 末尾でない経路は、制約の途中までの一致のみを許す
                                 let isFinalNextNode = indexMap.dualIndex(for: nextNode.range.endIndex).surfaceIndex == surfaceCount
                                 let isCompatible = if constraint.hasEOS {
                                     matched == newTotal && (newTotal < constraintLength || (newTotal == constraintLength && isFinalNextNode))
@@ -803,7 +812,9 @@ extension Kana2Kanji {
                         )
                     }
                     for index in node.prevs.indices {
-                        // メタ情報が制約免除対象と重なる語はモデル制約を掛けない (ユーザ辞書の語は常に免除、学習語はignoreMemoryAndUserDictionaryが偽のときだけ免除)。ただし、固定表記は免除の語にも掛ける。
+                        // [Hazkey Community Patch]
+                        // メタ情報が制約免除対象と重なる語はモデル制約を掛けない (ユーザ辞書の語は常に免除、学習語は免除を外す指定が無い場合のみ免除)
+                        // ただし、固定表記は免除の語にも掛ける
                         if node.data.metadata.isDisjoint(with: constraintExemptMetadata) {
                             let (matched, total) = mtPerPrev[index]
                             // 最終チェック（EOS時の条件に合わせる）
@@ -866,7 +877,9 @@ extension Kana2Kanji {
                             // 制約 AB 単語 ABC (OK)
                             // 制約 AB 単語 A   (OK)
                             // 制約 AB 単語 AC  (NG)
-                            // メタ情報が制約免除対象と重なる語はモデル制約を掛けない (ユーザ辞書の語は常に免除、学習語はignoreMemoryAndUserDictionaryが偽のときだけ免除)。ただし、固定表記は免除の語にも掛ける。
+                            // [Hazkey Community Patch]
+                            // メタ情報が制約免除対象と重なる語はモデル制約を掛けない (ユーザ辞書の語は常に免除、学習語は免除を外す指定が無い場合のみ免除)
+                            // ただし、固定表記は免除の語にも掛ける
                             if nextnode.data.metadata.isDisjoint(with: constraintExemptMetadata) {
                                 let (matchedPrev, totalPrev) = mtPerPrev[index]
                                 // ensure no prior mismatch
@@ -889,10 +902,11 @@ extension Kana2Kanji {
                                 }
                                 let newTotal = totalPrev + nextLen
                                 // [Hazkey Community Patch]
-                                // 末尾ノードでは制約との完全一致を許す。末尾でない経路は厳密なprefixのままにする。
+                                // 末尾ノードでは制約との完全一致を許す
+                                // 末尾でない経路は、制約の途中までの一致のみを許す
                                 let isFinalNextNode = indexMap.dualIndex(for: nextnode.range.endIndex).surfaceIndex == surfaceCount
                                 let ok: Bool = if constraint.hasEOS {
-                                    // require strict prefix of constraint, except for the final node reaching EOS
+                                    // 制約の途中までの一致が必要 (EOSに達する末尾ノードは完全一致も可)
                                     matchedExt == newTotal && (newTotal < constraintLength || (newTotal == constraintLength && isFinalNextNode))
                                 } else {
                                     // accept either: constraint is prefix of candidate, or candidate is prefix of constraint

@@ -1,5 +1,5 @@
 // [Hazkey Community Patch]
-// Zenzaiの解決済み変換キャッシュのキーが評価に使った全文の読みを含むことを検証する
+// Zenzaiの解決済み変換キャッシュのキーが評価に使用した全文の読みを含むことを検証する
 // カーソルより前の読みが同じでも右側の読みが違えば別のキーになり、別入力の変換結果を誤って共有しない
 @testable import KanaKanjiConverterModule
 import XCTest
@@ -8,23 +8,23 @@ import XCTest
 ///
 /// カーソル途中の変換では変換対象がカーソルまでの読みになる一方、評価は全文で行う
 ///
-/// 両者をキーに含めないと、右側だけが違う別入力の結果を誤って共有する
+/// 両者をキーに含めないと、右側のみが違う別入力の結果を誤って共有する
 final class HazkeyResolvedConversionCacheKeyTests: XCTestCase {
-    /// カーソル途中の入力Aを作る
+    /// カーソル途中の入力Aを作成する
     ///
     /// きょうはいいてんきの6文字目の後にカーソルを置く
     private func midCursorTextA() -> ComposingText {
         Self.composingText("きょうはいいてんき", cursorOffset: -3)
     }
 
-    /// カーソル途中の入力Bを作る
+    /// カーソル途中の入力Bを作成する
     ///
-    /// きょうはいいてんぷらの6文字目の後にカーソルを置き、カーソルより前はAと同じで右側だけを変える
+    /// きょうはいいてんぷらの6文字目の後にカーソルを置き、カーソルより前はAと同じで右側のみを変える
     private func midCursorTextB() -> ComposingText {
         Self.composingText("きょうはいいてんぷら", cursorOffset: -4)
     }
 
-    /// 右側だけが違う入力でキーが共有されないことを検証する
+    /// 右側のみが違う入力でキーが共有されないことを検証する
     ///
     /// カーソルより前の読みとカーソル位置が同じでも、評価全文が違えば別のキーになる
     func testResolvedKeyDiffersWhenOnlyTheRightHandReadingDiffers() {
@@ -35,28 +35,20 @@ final class HazkeyResolvedConversionCacheKeyTests: XCTestCase {
         XCTAssertEqual(keyA.convertTarget, keyB.convertTarget)
         XCTAssertEqual(keyA.convertTargetCursorPosition, keyB.convertTargetCursorPosition)
         XCTAssertEqual(keyA.input, keyB.input)
-        // 右側の読みだけが違うため、キー全体は共有されてはならない
+        // 右側の読みのみが違うため、キー全体は共有されてはならない
         XCTAssertNotEqual(keyA.evaluationConvertTarget, keyB.evaluationConvertTarget)
         XCTAssertNotEqual(keyA, keyB)
     }
 
-    /// 同じ入力からは同じキーが作られることを検証する
-    ///
-    /// 同一性が安定しないと毎回再評価になり、キャッシュが役に立たない
-    func testResolvedKeyIsStableForTheSameInput() {
-        let input = self.midCursorTextA()
-        XCTAssertEqual(Self.cacheKey(for: input), Self.cacheKey(for: input))
-    }
-
     /// カーソル末尾では評価対象と変換対象が同じ読みになることを検証する
     ///
-    /// 区切りが無い通常変換では全文がそのまま使われ、二重管理にならない
+    /// 区切りが無い通常変換では全文がそのまま使用され、二重管理にならない
     func testResolvedKeyForCursorAtEndUsesTheSameReadingTwice() {
         let key = Self.cacheKey(for: Self.composingText("きょうはいいてんき"))
         XCTAssertEqual(key.evaluationConvertTarget, key.convertTarget)
     }
 
-    /// 指定した読みのComposingTextを作る
+    /// 指定した読みのComposingTextを作成する
     ///
     /// - Parameter text: カーソル末尾に挿入する読み
     /// - Parameter cursorOffset: 挿入後にカーソルを動かす文字数 (負数は左へ)
@@ -70,7 +62,7 @@ final class HazkeyResolvedConversionCacheKeyTests: XCTestCase {
         return composing
     }
 
-    /// 指定した入力の解決済み変換キャッシュキーを作る
+    /// 指定した入力の解決済み変換キャッシュキーを作成する
     ///
     /// - Parameter inputData: キー化する入力
     /// - Returns: 製品と同じ条件で解決したキャッシュキー

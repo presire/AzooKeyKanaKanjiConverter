@@ -4,14 +4,14 @@ import Foundation
 import XCTest
 
 // [Hazkey Community Patch]
-// hasEOS制約の遷移検査が末尾ノードの完全一致を拒む境界不具合の回帰テストをまとめる
-// 遷移検査は次ノードの語を含めた長さに厳密なprefix (newTotal < constraintLength) を求めるため
+// EOS制約の遷移検査が末尾ノードの完全一致を拒む境界不具合の回帰テストをまとめる
+// 遷移検査は次ノードの語を含めた長さが制約より短いことを求めるため、
 // 末尾ノードで制約と完全一致する複数ノード経路が登録されず、EOS制約が単一ノード経路でしか満たせなかった
-/// EOS付きprefix制約の末尾境界の回帰テストをまとめる
+/// EOS付きの前方一致制約の末尾境界の回帰テストをまとめる
 ///
-/// `kana2lattice_all_with_prefix_constraint` の遷移検査が、末尾ノードでの完全一致を許すことを検証する
+/// kana2lattice_all_with_prefix_constraintの遷移検査が、末尾ノードでの完全一致を許すことを検証する
 final class HazkeyPrefixConstraintEOSBoundaryTests: XCTestCase {
-    /// 読み全体を一度に入れた組成テキストを作る
+    /// 読み全体を一度に入れた組成テキストを作成する
     ///
     /// - Parameter reading: 読み (ひらがな)
     /// - Returns: 読み全体を持つ組成テキスト
@@ -21,9 +21,9 @@ final class HazkeyPrefixConstraintEOSBoundaryTests: XCTestCase {
         return c
     }
 
-    /// 学習なしの辞書状態と変換器を作る
+    /// 学習なしの辞書状態と変換器を作成する
     ///
-    /// 静的辞書だけの経路で境界不具合を再現するため、学習は有効にしない
+    /// 静的辞書のみの経路で境界不具合を再現するため、学習は有効にしない
     ///
     /// - Returns: 辞書・辞書状態・変換器の組
     private func makePlainState() -> (DicdataStore, DicdataStoreState, Kana2Kanji) {
@@ -35,17 +35,17 @@ final class HazkeyPrefixConstraintEOSBoundaryTests: XCTestCase {
 
     /// 制約付きラティス変換の候補列を返す
     ///
-    /// `all_zenzai` が草稿から候補を作る手順 (`getCandidateData` と `processClauseCandidate`) と同じ方法で候補化する
+    /// all_zenzaiが草稿から候補を作成する手順 (getCandidateDataとprocessClauseCandidate) と同じ方法で候補化する
     ///
     /// - Parameters:
     ///   - kanaKanji: 変換器
     ///   - reading: 読み
     ///   - surface: 制約の表記 (UTF-8化して制約にする)
     ///   - hasEOS: 制約の終端一致要求
-    ///   - ignoreMemory: `ignoreMemoryAndUserDictionary` の値
-    ///   - nBest: `N_best`
+    ///   - ignoreMemory: 学習語とユーザ辞書の免除を外す指定の値
+    ///   - nBest: N_best
     ///   - state: 辞書状態
-    ///   - fixedPrefix: 固定表記 (nilのときは指定なし)
+    ///   - fixedPrefix: 固定表記 (nilの場合は指定なし)
     /// - Returns: 候補列 (先頭が最良)
     private func constrainedCandidates(
         _ kanaKanji: Kana2Kanji,
@@ -74,9 +74,11 @@ final class HazkeyPrefixConstraintEOSBoundaryTests: XCTestCase {
 
     /// EOS制約が静的辞書の複数ノード経路を受け入れることを検証する
     ///
-    /// 読み わたしはがくせい に対する 私は学生 は助詞 は を含むため単一辞書語ではあり得ず、必ず複数ノード (私/は/学生) になる
-    /// あしたこうえん → 明日公園 も複数ノードとみられるが、複合語の単一登録の可能性を排除できないため、助詞を含むこちらを選ぶ
-    /// 修正前は末尾ノード 学生 の遷移が厳密なprefix検査で棄却され、候補が空になる
+    /// 読み「わたしはがくせい」に対する「私は学生」は助詞「は」を含むため単一辞書語ではあり得ず、必ず複数ノード (私/は/学生) になる
+    ///
+    /// あしたこうえん→明日公園も複数ノードとみられるが、複合語の単一登録の可能性を排除できないため、助詞を含むこちらを選ぶ
+    ///
+    /// 修正前は末尾ノード「学生」への遷移が、制約より短いことを求める検査で棄却され、候補が空になる
     func testEOSConstraintAcceptsMultiNodeStaticPath() {
         let (_, state, kanaKanji) = self.makePlainState()
         for nBest in [1, 3] {
@@ -108,8 +110,9 @@ final class HazkeyPrefixConstraintEOSBoundaryTests: XCTestCase {
 
     /// EOS制約が完全一致しない経路を受け入れないことを検証する
     ///
-    /// 制約を末尾1文字欠けの厳密なprefix (私は学) にすると、全文を覆う経路はどれも完全一致しないため、候補は空のはず
-    /// 修正が非厳密な一致を許していないことの退行guard (修正の前後とも通る)
+    /// 制約を末尾の1文字が欠けた表記 (私は学) にすると、全文を覆う経路はどれも完全一致しないため、候補は空になる
+    ///
+    /// 修正が完全一致以外を許していないことの回帰テスト (修正の前後とも通る)
     func testEOSConstraintRejectsLongerOrShorterPath() {
         let (_, state, kanaKanji) = self.makePlainState()
         for nBest in [1, 3] {
@@ -123,16 +126,13 @@ final class HazkeyPrefixConstraintEOSBoundaryTests: XCTestCase {
                 state: state
             )
             let texts = candidates.map(\.text)
-            XCTAssertTrue(
-                texts.allSatisfy { $0 == "私は学" },
-                "N_best=\(nBest): EOS制約 私は学 と異なる表記を含んではならない (得られた候補: \(texts))"
-            )
+            XCTAssertEqual(texts, [], "N_best=\(nBest): EOS制約 私は学 を満たす経路は無い")
         }
     }
 
-    /// 非EOS制約がprefix一致を受け入れることを検証する
+    /// 非EOS制約が前方一致を受け入れることを検証する
     ///
-    /// 制約を先頭の語 私 だけにすると、全文経路 私は学生 がprefix一致で登録される (修正の前後とも通る退行guard)
+    /// 制約を先頭の語「私」のみにすると、全文経路「私は学生」が前方一致で登録される (修正の前後とも通る回帰テスト)
     func testNonEOSConstraintStillAcceptsPrefix() {
         let (_, state, kanaKanji) = self.makePlainState()
         for nBest in [1, 3] {
@@ -159,9 +159,11 @@ final class HazkeyPrefixConstraintEOSBoundaryTests: XCTestCase {
 
     /// 固定表記が制約免除の語にも掛かることを検証する
     ///
-    /// 動的ユーザ辞書の 喜海 は制約 機会 を素通しするが、制約全体を固定表記にすると除外される
-    /// 免除分岐は今回の修正で触らないため、修正の前後とも通る退行guard
-    /// `FixedPrefix` は素朴な2要素structのため、公開のメンバワイズ初期化子で直接作れる
+    /// 動的ユーザ辞書の「喜海」は制約「機会」を素通しするが、制約全体を固定表記にすると除外される
+    ///
+    /// 免除分岐は今回の修正では変更しないため、修正の前後とも通る回帰テスト
+    ///
+    /// FixedPrefixは素朴な2要素の構造体のため、公開のメンバワイズ初期化子で直接作成できる
     func testFixedPrefixStillAppliesToExemptNodes() {
         let (_, state, kanaKanji) = self.makePlainState()
         let userWord = DicdataElement(word: "喜海", ruby: "キカイ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -10)

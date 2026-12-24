@@ -43,16 +43,28 @@ final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
             self.element("の", "ノ"),
             kouen,
         ]
-        let priorities = ZenzCandidateEvaluator.learnedTokenPriorities(
-            candidateText: "日本語の公演",
-            data: data,
-            candidateTokenPieces: self.pieces(["日本語の", "公演"]),
-            normalize: self.nfkc
-        )
         let expected = logf(ZenzCandidateEvaluator.learningPriority(data: kouen))
-        XCTAssertEqual(priorities?.count, 2)
-        XCTAssertEqual(priorities?[0], 0)
-        XCTAssertEqual(priorities?[1] ?? -1, expected, accuracy: 1e-5)
+        let cases: [(pieces: [String], normalize: (String) -> String, expected: [Float], label: String)] = [
+            (["日本語の", "公演"], self.nfkc, [0, expected], "subword merge"),
+            (["日", "本", "語", "の", "公", "演"], self.zenzNormalize, [0, 0, 0, 0, expected, expected], "per-character tokens for zenz"),
+        ]
+        for testCase in cases {
+            let priorities = ZenzCandidateEvaluator.learnedTokenPriorities(
+                candidateText: "日本語の公演",
+                data: data,
+                candidateTokenPieces: self.pieces(testCase.pieces),
+                normalize: testCase.normalize
+            )
+            XCTAssertEqual(priorities?.count, testCase.expected.count, testCase.label)
+            for (index, expectedValue) in testCase.expected.enumerated() {
+                XCTAssertEqual(
+                    priorities?[index] ?? -1,
+                    expectedValue,
+                    accuracy: 1e-5,
+                    "\(testCase.label) index \(index)"
+                )
+            }
+        }
     }
 
     func testLearnedPrioritiesDoNotBoostTokenStraddlingNormalAndLearnedWord() {
@@ -134,83 +146,39 @@ final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
         )
     }
 
-    func testLearnedPrioritiesMatchPerCharacterTokensForZenz() {
-        let kouen = self.learned("公演", "コウエン")
-        let data = [
-            self.element("日本", "ニホン"),
-            self.element("語", "ゴ"),
-            self.element("の", "ノ"),
-            kouen,
-        ]
-        let priorities = ZenzCandidateEvaluator.learnedTokenPriorities(
-            candidateText: "日本語の公演",
-            data: data,
-            candidateTokenPieces: self.pieces(["日", "本", "語", "の", "公", "演"]),
-            normalize: self.zenzNormalize
-        )
-        let expected = logf(ZenzCandidateEvaluator.learningPriority(data: kouen))
-        XCTAssertEqual(priorities?.count, 6)
-        XCTAssertEqual(priorities?[0], 0)
-        XCTAssertEqual(priorities?[1], 0)
-        XCTAssertEqual(priorities?[2], 0)
-        XCTAssertEqual(priorities?[3], 0)
-        XCTAssertEqual(priorities?[4] ?? -1, expected, accuracy: 1e-5)
-        XCTAssertEqual(priorities?[5] ?? -1, expected, accuracy: 1e-5)
-    }
-
     // MARK: - F2: reusableAddressedTokenCount
 
-    func testReusableAddressedTokenCountDoesNotSkipUncheckedSubword() {
-        let count = ZenzCandidateEvaluator.reusableAddressedTokenCount(
-            candidateTokenPieces: self.pieces(["ありがとう", "ご", "ざい", "ます"]),
-            prefixConstraint: Kana2Kanji.PrefixConstraint(Array("ありがと".utf8)),
-            normalize: self.nfkc
-        )
-        XCTAssertEqual(count, 0)
-
-        let mergedCount = ZenzCandidateEvaluator.reusableAddressedTokenCount(
-            candidateTokenPieces: self.pieces(["日本語の", "変換"]),
-            prefixConstraint: Kana2Kanji.PrefixConstraint(Array("日".utf8)),
-            normalize: self.nfkc
-        )
-        XCTAssertEqual(mergedCount, 0)
-    }
-
     func testReusableAddressedTokenCountSkipsExactLeadingSubwordTokens() {
-        let tokenPieces = self.pieces(["ありがとう", "ご", "ざい", "ます"])
-        XCTAssertEqual(
-            ZenzCandidateEvaluator.reusableAddressedTokenCount(
-                candidateTokenPieces: tokenPieces,
-                prefixConstraint: Kana2Kanji.PrefixConstraint(Array("ありがとう".utf8)),
-                normalize: self.nfkc
-            ),
-            1
-        )
-        XCTAssertEqual(
-            ZenzCandidateEvaluator.reusableAddressedTokenCount(
-                candidateTokenPieces: tokenPieces,
-                prefixConstraint: Kana2Kanji.PrefixConstraint(Array("ありがとうご".utf8)),
-                normalize: self.nfkc
-            ),
-            2
-        )
-        XCTAssertEqual(
-            ZenzCandidateEvaluator.reusableAddressedTokenCount(
-                candidateTokenPieces: self.pieces(["あ", "り", "が", "と", "う"]),
-                prefixConstraint: Kana2Kanji.PrefixConstraint(Array("ありがと".utf8)),
-                normalize: self.identity
-            ),
-            4
-        )
+        let cases: [(pieces: [String], constraint: String, normalize: (String) -> String, expected: Int, label: String)] = [
+            (["ありがとう", "ご", "ざい", "ます"], "ありがと", self.nfkc, 0, "constraint ends inside leading token"),
+            (["日本語の", "変換"], "日", self.nfkc, 0, "merged token is not skipped"),
+            (["ありがとう", "ご", "ざい", "ます"], "ありがとう", self.nfkc, 1, "exact first token"),
+            (["ありがとう", "ご", "ざい", "ます"], "ありがとうご", self.nfkc, 2, "exact first two tokens"),
+            (["あ", "り", "が", "と", "う"], "ありがと", self.identity, 4, "per-character tokens"),
+        ]
+        for testCase in cases {
+            let count = ZenzCandidateEvaluator.reusableAddressedTokenCount(
+                candidateTokenPieces: self.pieces(testCase.pieces),
+                prefixConstraint: Kana2Kanji.PrefixConstraint(Array(testCase.constraint.utf8)),
+                normalize: testCase.normalize
+            )
+            XCTAssertEqual(count, testCase.expected, testCase.label)
+        }
     }
 
-    func testReusableAddressedTokenCountNormalizesConstraintForJinenNFKC() {
-        let count = ZenzCandidateEvaluator.reusableAddressedTokenCount(
-            candidateTokenPieces: self.pieces(["A", "B"]),
-            prefixConstraint: Kana2Kanji.PrefixConstraint(Array("Ａ".utf8)),
-            normalize: self.nfkc
-        )
-        XCTAssertEqual(count, 1)
+    func testReusableAddressedTokenCountNormalizesConstraint() {
+        let cases: [(pieces: [String], constraint: String, normalize: (String) -> String, expected: Int, label: String)] = [
+            (["A", "B"], "Ａ", self.nfkc, 1, "jinen NFKC"),
+            (["あ", "\u{3000}", "い"], "あ ", self.zenzNormalize, 2, "zenz space"),
+        ]
+        for testCase in cases {
+            let count = ZenzCandidateEvaluator.reusableAddressedTokenCount(
+                candidateTokenPieces: self.pieces(testCase.pieces),
+                prefixConstraint: Kana2Kanji.PrefixConstraint(Array(testCase.constraint.utf8)),
+                normalize: testCase.normalize
+            )
+            XCTAssertEqual(count, testCase.expected, testCase.label)
+        }
     }
 
     func testHazkeyNFKCComposesHalfwidthVoicedKana() {
@@ -224,7 +192,7 @@ final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
-    /// 省略の対象の全文字が、単独でも前後に並べても Foundation の正規化と同じバイト列になることを確かめる
+    /// 省略の対象の全文字が、単独でも前後に並べてもFoundationの正規化と同じバイト列になることを確かめる
     func testHazkeyNFKCSkipMatchesFoundationForEveryStableScalar() {
         let foundationNFKC: (String) -> String = {
             $0.decomposedStringWithCompatibilityMapping.precomposedStringWithCanonicalMapping
@@ -247,7 +215,7 @@ final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
         }
     }
 
-    /// NFKC で変化する文字を含む文字列は、従来どおり正規化されることを確かめる
+    /// NFKCで変化する文字を含む文字列は、従来どおり正規化されることを確かめる
     func testHazkeyNFKCNormalizesStringsWithUnstableScalars() {
         let foundationNFKC: (String) -> String = {
             $0.decomposedStringWithCompatibilityMapping.precomposedStringWithCanonicalMapping
@@ -259,15 +227,6 @@ final class HazkeyJinenSubwordAlignmentTests: XCTestCase {
         }
         XCTAssertEqual("漢字ｶﾞ".hazkeyNFKC, "漢字ガ")
         XCTAssertEqual("が".hazkeyNFKC, "が")
-    }
-
-    func testReusableAddressedTokenCountNormalizesSpaceForZenz() {
-        let count = ZenzCandidateEvaluator.reusableAddressedTokenCount(
-            candidateTokenPieces: self.pieces(["あ", "\u{3000}", "い"]),
-            prefixConstraint: Kana2Kanji.PrefixConstraint(Array("あ ".utf8)),
-            normalize: self.zenzNormalize
-        )
-        XCTAssertEqual(count, 2)
     }
 
     func testReusableAddressedTokenCountReturnsZeroForInvalidUTF8Constraint() {

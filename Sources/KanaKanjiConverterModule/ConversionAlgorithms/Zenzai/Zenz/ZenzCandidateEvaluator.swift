@@ -23,7 +23,7 @@ struct ZenzEvaluationCacheKey: Sendable, Equatable, Hashable {
         var isLearned: Bool
         // [Hazkey Community Patch]
         // ユーザ辞書の語の範囲のトークンは評価で常に受け入れるため、評価結果はこのフラグに依存する
-        // jinenは辞書をプロンプトに入れないので、プロンプトだけではユーザ辞書の語を区別できない
+        // jinenは辞書をプロンプトに入れないので、プロンプトのみではユーザ辞書の語を区別できない
         var isFromUserDictionary: Bool
         // [Hazkey Community Patch]
         // 要求で保護を指定された学習語も評価で常に受け入れるため、評価結果はこのフラグにも依存する
@@ -104,6 +104,7 @@ final class ZenzEvaluationCache: @unchecked Sendable {
 }
 
 struct ZenzCandidateEvaluator {
+    // [Hazkey Community Patch]
     static func evaluate(
         context: ZenzContext,
         input: String,
@@ -182,7 +183,7 @@ struct ZenzCandidateEvaluator {
             }
         }
         // [Hazkey Community Patch]
-        // jinenではprofile/topic/style/preferenceと右文脈とalignment separatorを落としprofileは左文脈の先頭へ畳み込む
+        // jinenではプロファイル・話題・文体・好み・右文脈・アラインメントの区切りを落とし、プロファイルは左文脈の先頭へ畳み込む
         // zenz v3と同一のタグ構造 (EE02/EE00/EE01) にする
         let effectiveConfig = context.isJinenModel
             ? Self.jinenEvaluationMode(versionDependentConfig)
@@ -237,15 +238,15 @@ struct ZenzCandidateEvaluator {
             memoizationCache: memoizationCache
         )
         // [Hazkey Community Patch]
-        // addBOS=falseのJinen経路でトークン化失敗時に空配列が返った場合でもstartOffset=-1の不正添字を防ぐ
+        // BOSを付けないJinenの経路でトークン化に失敗して空配列が返った場合でも、ロジットの開始位置が-1になる不正な添字を防ぐ
         guard !promptTokens.isEmpty else {
             debug("promptTokens is empty")
             return .error
         }
         let candidateTokens = context.encode(candidateTextForEvaluation, addBOS: false, addEOS: false)
         // [Hazkey Community Patch]
-        // 評価済み接頭辞の再利用、学習語の加点、ユーザ辞書の語・指定学習語の保護のいずれかが必要なときだけ
-        // candidateTokenPiecesを1回だけ生成して共有する
+        // 評価済み接頭辞の再利用、学習語の加点、ユーザ辞書の語・指定学習語の保護のいずれかが必要な場合のみ、
+        // 候補のトークンの文字列の一覧を1回のみ生成して共有する
         let needsLearnedPriorities = candidate.data.contains(where: { $0.metadata.contains(.isLearned) })
         let needsUserDictionaryProtection = candidate.data.contains(where: wordProtection.protects)
         var candidateTokenPieces: [[UInt8]] = if reusesAddressedPrefix || needsLearnedPriorities || needsUserDictionaryProtection {
@@ -277,7 +278,8 @@ struct ZenzCandidateEvaluator {
             nil
         }
         // [Hazkey Community Patch]
-        // ユーザ辞書の語の範囲に収まる候補のトークン。位置は実際の candidateTokens の復号結果で決める
+        // ユーザ辞書の語の範囲に収まる候補のトークン
+        // 位置は実際の候補のトークンの復号結果で決める
         // 要求で指定された学習語も、ユーザ辞書の語と同じく保護する (Kana2Kanji.ZenzaiWordProtection)
         var userDictionaryProtection: UserDictionaryProtection? = if needsUserDictionaryProtection {
             Self.userDictionaryProtection(
@@ -313,15 +315,15 @@ struct ZenzCandidateEvaluator {
 
         var altTokens = FixedSizeHeap<AlternativeHighProbToken>(size: requestRichCandidates ? 5 : 0)
         // [Hazkey Community Patch]
-        // 候補側のトークンだけを復号する
+        // 候補側のトークンのみを復号する
         // jinenのU+EE00〜EE02はCONTROLトークンでllama_token_to_piece(special: false)が空文字列に復号するため、
-        // プロンプトを含めて復号しdropFirst(normalizedPrompt)で落とす旧方式は生成の先頭を欠落させた
-        // zenzでは復号結果がnormalizedPromptとバイト同一なので結果は変わらない
-        // 同じトークンスライスの先例はpersonalization分岐 (tokens[..<i].dropFirst(promptTokens.count)) にある
+        // プロンプトを含めて復号し、正規化後のプロンプトの分を先頭から落とす旧方式は生成の先頭を欠落させた
+        // zenzではプロンプトの復号結果が正規化後のプロンプトとバイト同一なので結果は変わらない
+        // 候補側のトークンのみを切り出す先例は個人化の分岐にある
         // [Hazkey Community Patch]
-        // 候補の先頭部分の復号を積み上げ式にする。
-        // i は評価ループで単調増加するため、前回までの復号結果に tokens[decodedCandidateEnd ..< i] だけを足す。
-        // 呼ばれた時にだけ伸ばすので、非 rich 経路の復号量は従来と変わらず、学習優先で次へ進む経路も自然に含まれる。
+        // 候補の先頭部分の復号を積み上げ式にする
+        // 判定する位置は評価ループで単調増加するため、前回までの復号結果に増えた範囲のトークンのみを足す
+        // 呼ばれた時にのみ伸ばすので、候補一覧用の評価ではない経路の復号量は従来と変わらず、学習語の加点で次へ進む経路も自然に含まれる
         var decodedCandidateBytes: [UInt8] = []
         var decodedCandidateEnd = promptTokens.count
         func appendPieces(of slice: ArraySlice<NeuralToken>, to bytes: inout [UInt8]) {
@@ -340,6 +342,7 @@ struct ZenzCandidateEvaluator {
             return decodedCandidateBytes
         }
 
+        // [Hazkey Community Patch]
         var vocabScanNanoseconds: UInt64 = 0
         defer {
             if vocabScanNanoseconds > 0 {
@@ -348,10 +351,10 @@ struct ZenzCandidateEvaluator {
         }
 
         // [Hazkey Community Patch]
-        // 予測トークンが候補の続きと一致するときは、候補を不合格にせず、予測トークンの区切りに合わせて評価を続ける
-        // Jinenのように複数文字のトークンを持つモデルでは、予測「短」と候補「短期」のように、文字は合っていて区切りだけが違うことがある
+        // 予測トークンが候補の続きと一致する場合は、候補を不合格にせず、予測トークンの区切りに合わせて評価を続ける
+        // Jinenのように複数文字のトークンを持つモデルでは、予測「短」と候補「短期」のように、文字は合っていて区切りのみが違うことがある
         // ここで不合格にすると、同じ候補が新しい制約も満たすので、zenzai.swiftの制約ループが打ち切ってしまう
-        // 区切り直しは回数だけで制限し、経過時間は見ない (評価結果をキャッシュするため、同じ入力には同じ結果を返す)
+        // 区切り直しは回数のみで制限し、経過時間は見ない (評価結果をキャッシュするため、同じ入力には同じ結果を返す)
         var retokenizationCount = 0
         var retokenizedIndex: Int? = nil
         var normalizedEvaluationBytes: [UInt8]? = nil
@@ -375,8 +378,8 @@ struct ZenzCandidateEvaluator {
             if rest.isEmpty {
                 return []
             }
-            // 残りは正規化済みなので、encodeRawでそのままトークンに分ける
-            // 分けたトークンを戻した文字列が残りと一致しない場合 (先頭に空白が付くなど) は区切り直さない
+            // 残りは正規化済みなので、再び正規化せずにそのままトークンに分ける
+            // 分けたトークンを戻した文字列が残りと一致しない場合 (先頭に空白が付く等) は区切り直さない
             let tail = context.encodeRaw(rest, addBOS: false, addEOS: false)
             guard !tail.isEmpty, tail.flatMap(piece) == Array(rest.utf8) else {
                 return nil
@@ -504,7 +507,7 @@ struct ZenzCandidateEvaluator {
                 vocabScanNanoseconds &+= ZenzInferencePerf.shared.elapsed(since: vocabScanStartedAt)
 
                 // [Hazkey Community Patch]
-                // トークンの判定は candidateTokenDecision(...) にまとめ、ユーザ辞書の語の範囲のトークンは常に受け入れる
+                // トークンの判定はcandidateTokenDecision(...)にまとめ、ユーザ辞書の語の範囲のトークンは常に受け入れる
                 let candidateTokenIndex = i - promptTokens.count
                 let learnedPriority = learnedTokenPriorities.map {
                     candidateTokenIndex < $0.count ? $0[candidateTokenIndex] : 0
@@ -571,12 +574,12 @@ struct ZenzCandidateEvaluator {
         }
 
         // [Hazkey Community Patch]
-        // 区切り直した後は、その位置のlogitsを取り直して続きを評価する
-        // 前回のlogitsは次の呼び出しで無効になるため使わない
+        // 区切り直した後は、その位置のロジットを取り直して続きを評価する
+        // 前回のロジットは次の呼び出しで無効になるため使用しない
         var logitsStartIndex = startOffset
         var firstTokenIndex = startOffset + 1
         // [Hazkey Community Patch]
-        // 再帰型モデルは打鍵の間で変わらない接頭辞の状態を使い回す
+        // 再帰型モデルは打鍵の間で変わらない接頭辞の状態を再利用する
         let stablePrefixCount = context.stablePrefixTokenCount(
             prompt: prompt,
             promptTokens: promptTokens,
@@ -588,8 +591,8 @@ struct ZenzCandidateEvaluator {
         let evaluatesHeadFirst = context.isJinenModel && !requestRichCandidates
         var isHeadEvaluation = evaluatesHeadFirst
         while firstTokenIndex < tokens.endIndex {
-            // token iの判定に必要なのはtoken i - 1のlogitsまでなので、
-            // 最終候補token自体はdecodeしない
+            // token i の判定に必要なのは token i - 1 のlogitsまでなので、
+            // 最終候補token自体はdecodeしない。
             let lastTokenIndex = tokens.endIndex - 1
             // 上限を超える候補は分けず、従来どおり評価の失敗とする
             let evaluationEnd = isHeadEvaluation && lastTokenIndex <= context.maxEvaluationTokenCount
@@ -647,7 +650,7 @@ struct ZenzCandidateEvaluator {
         lastTokenIndex - logitsStartIndex > 32 ? logitsStartIndex + 4 : lastTokenIndex
     }
 
-    /// jinen (Qwen3) 用にv3条件 (profile/topic/style/preference) と右文脈とalignment separatorを除いたモードを返す
+    /// jinen (Qwen3) 用にv3の条件 (プロファイル・話題・文体・好み)・右文脈・アラインメントの区切りを除いたモードを返す
     ///
     /// 既存zenzのモードは無変更
     ///
@@ -674,7 +677,7 @@ struct ZenzCandidateEvaluator {
     /// jinen用の区切り文字
     ///
     /// karukan (jinen作者のIME、karukan-im/core/src/core/engine/model.rs) はペルソナと文脈を半角空白でつなぐが、
-    /// hazkeyが使うllama.cpp内蔵トークナイザではNFKC後のU+0020がバイトフォールバック (230,154,133) になり学習時のHF符号化 (260) と食い違うことをtodo 1の判定ゲートで実測した (S=" "は0/12一致、S="。"は12/12一致)
+    /// Hazkey Communityが使用するllama.cpp内蔵トークナイザではNFKC後のU+0020がバイトフォールバック (230,154,133) になり、学習時のHF符号化 (260) と食い違うことを実測で確認した (S=" "は0/12一致、S="。"は12/12一致)
     ///
     /// そのため既定は句点とする
     ///
@@ -683,20 +686,20 @@ struct ZenzCandidateEvaluator {
 
     /// jinen (Qwen3) の候補評価用モード
     ///
-    /// jinenAdjustedModeの結果に元のv3 profileを左文脈の先頭へ「P + S + C」として畳み込む
+    /// jinen向けに調整したモードの左文脈の先頭へ、元のv3のプロファイルを「P + S + C」として畳み込む
     ///
-    /// PはNFKC→trim→末尾25文字→trim (karukanのpersona正規化と同じ順序に切り口のtrimを加えたもの)
+    /// PはNFKC→前後の空白の除去→末尾25文字→前後の空白の除去 (karukanのペルソナの正規化と同じ順序に、切り口の空白の除去を加えたもの)
     ///
-    /// SはjinenPersonaSeparator (Pが既に文末記号。、.!?で終わるときは空にする)
+    /// Sはjinen用の区切り文字 (Pが既に文末記号の「。」「.」「!」「?」で終わる場合は空にする)
     ///
-    /// Cは従来の切り詰め (mode.maxLeftSideContextLength ?? 40、40の出所はZenzPromptBuilder.trimmedModeContextの既定値) を先に適用した左文脈
+    /// Cは従来の切り詰め (左文脈の最大長、未指定なら40、40の出所はZenzPromptBuilder.trimmedModeContextの既定値) を先に適用した左文脈
     ///
-    /// 畳み込み後の全体長をmaxLeftSideContextLengthに固定するためペルソナは別枠で残り後段のsuffixで切られない
+    /// 左文脈の最大長を畳み込み後の全体長にするため、ペルソナは別枠で残り、後段の末尾部分の切り出しで削られない
     ///
-    /// profileが空なら調整済みモードをそのまま返す
+    /// プロファイルが空なら調整済みモードをそのまま返す
     ///
     /// - Parameter config: 畳み込み元のバージョン別モード
-    /// - Returns: profileを左文脈へ畳み込んだバージョン別モード
+    /// - Returns: プロファイルを左文脈へ畳み込んだバージョン別モード
     /// - Note: [Hazkey Community Patch]
     static func jinenEvaluationMode(
         _ config: ConvertRequestOptions.ZenzaiVersionDependentMode
@@ -812,7 +815,7 @@ struct ZenzCandidateEvaluator {
     enum ArgmaxPieceAlignment: Equatable {
         /// 予測トークンが候補の続きの先頭と一致する
         ///
-        /// remainderは、予測トークンの後に残る候補の文字列
+        /// 関連値は、予測トークンの後に残る候補の文字列
         case retokenize(remainder: String)
         /// 予測トークンが候補の続きと一致しない
         case mismatch
@@ -820,14 +823,15 @@ struct ZenzCandidateEvaluator {
 
     /// 不合格になった位置で、予測トークンに合わせて候補を区切り直せるかを判定する
     ///
-    /// 予測トークンが候補のトークンと異なり、候補の続きの先頭と一致するときだけ区切り直す
+    /// 予測トークンが候補のトークンと異なり、候補の続きの先頭と一致する場合のみ区切り直す
+    ///
     /// 予測トークンの後に残る部分が文字の途中で始まる場合は区切り直さない
     ///
     /// - Parameters:
     ///   - candidateRemainder: 不合格になった位置から後ろの候補 (正規化済みのバイト列)
     ///   - candidatePiece: 不合格になった位置の候補のトークン (バイト列)
     ///   - maxPiece: モデルが予測したトークン (バイト列)
-    /// - Returns: 区切り直せるときは残りの文字列を持つretokenize、それ以外はmismatch
+    /// - Returns: 区切り直せる場合は残りの文字列を持つretokenize、それ以外はmismatch
     /// - Note: [Hazkey Community Patch]
     static func argmaxPieceAlignment(
         candidateRemainder: [UInt8],
@@ -844,9 +848,12 @@ struct ZenzCandidateEvaluator {
     }
 
     // [Hazkey Community Patch]
-    // 候補のトークン1つの判定。evaluateAsIs(...) のループから切り出し、モデルなしで検証できるようにする
+    // 候補のトークン1つの判定
+    // モデルなしで検証するため、evaluateAsIs(...)のループから切り出す
     enum CandidateTokenDecision: Equatable {
-        /// 候補のトークンを受け入れる。`collectsAlternatives` はリッチな候補の代替の制約を集めてよいか
+        /// 候補のトークンを受け入れる
+        ///
+        /// 関連値は、候補一覧用の代替の制約を集めてよいか
         case accept(collectsAlternatives: Bool)
         case wholeResult
         case fixRequired
@@ -880,6 +887,8 @@ struct ZenzCandidateEvaluator {
     }
 
     /// 候補の中のユーザ辞書の語の範囲
+    ///
+    /// - Note: [Hazkey Community Patch]
     struct UserDictionaryProtection: Equatable {
         var tokenMask: [Bool]
         /// モデル用に正規化した表記での範囲と、その範囲の元の表記
@@ -907,9 +916,9 @@ struct ZenzCandidateEvaluator {
     }
 
     // [Hazkey Community Patch]
-    /// 候補文字列と要素列とトークン復号片の整合を検証して位置合わせに必要な情報を返す
+    /// 候補文字列と要素列とトークン復号片の整合を検証し、位置合わせに必要な情報を返す
     ///
-    /// 固定部分の除去でdataの先頭要素が固定部分を含む場合でも、先頭の余剰バイト数leadingDropCountを算出する
+    /// 固定部分の除去で辞書要素列の先頭要素が固定部分を含む場合でも、先頭の余剰バイト数を算出する
     ///
     /// 復号バイト列が正規化後の候補表記で始まらない場合は不整合としてnilを返す
     ///
@@ -970,15 +979,15 @@ struct ZenzCandidateEvaluator {
     // [Hazkey Community Patch]
     /// 既存の先頭制約で評価済みとみなして省略できる候補トークン数を返す
     ///
-    /// 制約文字列をモデルの正規化空間へ揃えた上で、実際のcandidateTokenPiecesの先頭から完全一致するトークンだけを数える
+    /// 制約文字列をモデルの正規化空間へ揃えた上で、実際の候補のトークンの文字列の先頭から完全一致するトークンのみを数える
     ///
-    /// サブワード分割の食い違いで未評価トークンを飛ばさないよう、部分一致や空ピースで直ちに打ち切る
+    /// サブワード分割の食い違いで未評価トークンを飛ばさないため、部分一致や空のトークンの文字列で直ちに打ち切る
     ///
     /// - Parameters:
     ///   - candidateTokenPieces: 候補トークンごとの復号バイト列
     ///   - prefixConstraint: 直前までに得られている先頭制約
     ///   - normalize: モデルの比較空間へ文字列を正規化する関数
-    /// - Returns: 先頭から評価を省略できるトークン数 (0以上candidateTokenPieces.count以下)
+    /// - Returns: 先頭から評価を省略できるトークン数 (0以上、候補のトークン数以下)
     static func reusableAddressedTokenCount(
         candidateTokenPieces: [[UInt8]],
         prefixConstraint: Kana2Kanji.PrefixConstraint,
@@ -1006,7 +1015,7 @@ struct ZenzCandidateEvaluator {
     // [Hazkey Community Patch]
     /// 候補トークン列の各位置へ適用する学習語の加点配列を返す
     ///
-    /// サブワードトークナイザで単語境界をまたぐ結合が起きても位置がずれないよう、実際のcandidateTokenPiecesの復号バイト範囲で判定する
+    /// サブワードトークナイザで単語境界をまたぐ結合が起きても位置がずれないため、実際の候補のトークンの復号バイト範囲で判定する
     ///
     /// 連続する学習要素の和集合に完全に収まるトークンへ加点し、複数の学習要素をまたぐ場合は過大な加点を防ぐため最小値を採る
     ///
@@ -1017,7 +1026,7 @@ struct ZenzCandidateEvaluator {
     ///   - data: 候補を構成する辞書要素列
     ///   - candidateTokenPieces: 候補トークンごとの復号バイト列
     ///   - normalize: モデルの比較空間へ文字列を正規化する関数
-    /// - Returns: 各トークンに対応する対数加点配列 (長さはcandidateTokenPieces.count)、適用不可ならnil
+    /// - Returns: 各トークンに対応する対数加点配列 (長さは候補のトークン数)、適用不可ならnil
     static func learnedTokenPriorities(
         candidateText: String,
         data: [DicdataElement],
@@ -1076,7 +1085,7 @@ struct ZenzCandidateEvaluator {
             guard !piece.isEmpty else {
                 return 0
             }
-            // 途切れのない学習要素の並びでpieceRange全体が覆われる場合だけ加点を与える
+            // 途切れのない学習要素の並びでトークンのバイト範囲全体が覆われる場合のみ加点を与える
             var coveredEnd = pieceRange.lowerBound
             var minPriority: Float?
             for range in learnedRanges {
@@ -1096,6 +1105,7 @@ struct ZenzCandidateEvaluator {
         }
     }
 
+    // [Hazkey Community Patch]
     static func userDictionaryProtection(
         candidateText: String,
         data: [DicdataElement],
@@ -1167,6 +1177,7 @@ struct ZenzCandidateEvaluator {
         return UserDictionaryProtection(tokenMask: tokenMask, surfaceRanges: protectedRanges)
     }
 
+    // [Hazkey Community Patch]
     static func learningPriority(data: DicdataElement) -> Float {
         // 文字数の長い候補ほど優先的に適用されるようにする
         // 積極的な複合語化の効果を期待

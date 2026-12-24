@@ -1,4 +1,5 @@
-// [Hazkey Community Patch] LinuxでもSHA-256と書き込みロックを使えるため実行する
+// [Hazkey Community Patch]
+// LinuxでもSHA-256と書き込みロックを使用できるため実行する
 #if os(macOS) || os(Linux)
 import Foundation
 import XCTest

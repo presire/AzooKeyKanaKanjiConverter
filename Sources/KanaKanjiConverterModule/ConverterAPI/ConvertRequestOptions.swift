@@ -245,9 +245,10 @@ public struct ConvertRequestOptions: Sendable {
         ///
         /// 使用するGGMLデバイスとGPUへオフロードする層数を指定する
         ///
-        /// - Note: 7ka-hiira/AzooKeyKanaKanjiConverterのcommit 8b4befcから移植
+        /// - Note: [Hazkey Community Patch]
+        ///   7ka-hiira/AzooKeyKanaKanjiConverterのcommit 8b4befcから移植
         public struct DeviceConfig: Sendable, Equatable {
-            /// デバイス構成を作る
+            /// デバイス構成を作成する
             ///
             /// - Parameters:
             ///   - deviceName: 使用するデバイス名 (nilの場合は自動選択)
@@ -280,9 +281,10 @@ public struct ConvertRequestOptions: Sendable {
         ///    - personalizationMode: values for personalization.
         ///    - versionDependentMode: specify zenz model version and its configuration.
         ///    - deviceConfig: GGMLバックエンドデバイスの構成 (GPUへオフロードする層数とデバイス選択)
-        ///    - correctionHistoryDirectory: 訂正履歴の保存先 (再帰型モデルのときだけ使う。nilなら訂正履歴を使わない)
+        ///    - correctionHistoryDirectory: 訂正履歴の保存先 (再帰型モデルの場合のみ使用し、nilなら訂正履歴を使用しない)
         ///
-        /// - Note: [Hazkey Community Patch] Linuxは再帰型モデルもこの経路で読むため、訂正履歴の保存先を受け取る
+        /// - Note: [Hazkey Community Patch]
+        ///   Linuxは再帰型モデルもこの経路で読み込むため、訂正履歴の保存先を受け取る
         public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), deviceConfig: DeviceConfig = DeviceConfig(), correctionHistoryDirectory: URL? = nil) -> Self {
             ZenzaiMode(
                 enabled: true,
@@ -315,7 +317,7 @@ public struct ConvertRequestOptions: Sendable {
                 requestRichCandidates: requestRichCandidates,
                 versionDependentMode: .v3(context),
                 // [Hazkey Community Patch]
-                // fork の ZenzaiMode は deviceConfig に既定値を持たないため、既定の構成 (自動選択) を明示する。
+                // このフォークのZenzaiModeはデバイス構成に既定値を持たないため、既定の構成 (自動選択) を明示する
                 deviceConfig: DeviceConfig(),
                 backend: .nagamochi(library: backendLibrary),
                 correctionHistoryDirectory: correctionHistoryDirectory
@@ -329,6 +331,8 @@ public struct ConvertRequestOptions: Sendable {
         var personalizationMode: PersonalizationMode?
         var versionDependentMode: ZenzaiVersionDependentMode
         /// GGMLバックエンドデバイスの構成
+        ///
+        /// - Note: [Hazkey Community Patch]
         var deviceConfig: DeviceConfig
         var backend: ZenzaiBackend = .zenz
         var correctionHistoryDirectory: URL?
@@ -336,9 +340,11 @@ public struct ConvertRequestOptions: Sendable {
         // [Hazkey Community Patch]
         /// Zenzaiの評価で、ユーザ辞書の語と同じく保護する学習語 (読みはカタカナ、表記はラティスの語と同じもの)
         ///
-        /// 学習語 (`.isLearned`) のうち読みと表記が一致するものだけを、この要求の間、評価で常に受け入れ、
-        /// 学習語の制約を外す再試行へ送らず、次の打鍵の制約へ引き継がない。
-        /// 呼び出し側は、語を選び直した文脈と同じ文脈の要求にだけ渡すこと (全ての要求に渡すと、別の文脈でも語が固定される)。
+        /// 読みと表記が一致する学習語のみを、この要求の間は評価で常に受け入れる
+        ///
+        /// 該当する語は学習語の制約を外す再試行へ送らず、次の打鍵の制約へ引き継がない
+        ///
+        /// 呼び出し側は、語を選び直した文脈と同じ文脈の要求にのみ渡す (全ての要求に渡すと、別の文脈でも語が固定される)
         public var protectedLearnedWords: Set<ProtectedLearnedWord> = []
 
         // [Hazkey Community Patch]

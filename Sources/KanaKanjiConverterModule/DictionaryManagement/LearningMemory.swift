@@ -115,6 +115,8 @@ struct LongTermLearningMemory {
         /// - Parameter data: メタデータファイル全体のバイナリ
         /// - Returns: ノードごとのメタデータの並び
         /// - Throws: 壊れた内容の場合はLearningMemoryEnumerationErrorのmalformedMetadata
+        ///
+        /// - Note: [Hazkey Community Patch]
         static func readAll(from data: Data) throws -> [MetadataBlock] {
             let nodeCountSize = MemoryLayout<UInt32>.size
             guard data.count >= nodeCountSize else {
@@ -243,7 +245,7 @@ struct LongTermLearningMemory {
 
     /// 永続化済み学習メモリから指定した読みに完全一致する行のキーを取得する
     ///
-    /// 変換経路が持つmemoryのLOUDSで各読みをノード番号へ解決する
+    /// 変換経路が持つ学習データのLOUDSで各読みをノード番号へ解決する
     ///
     /// 番号をシャード別にまとめることで、シャードの読み出しを1回の呼び出しで高々1回に抑える
     ///
@@ -251,11 +253,13 @@ struct LongTermLearningMemory {
     ///
     /// - Parameters:
     ///   - directoryURL: 学習データの置き場
-    ///   - louds: 変換経路が持つmemoryのLOUDS
+    ///   - louds: 変換経路が持つ学習データのLOUDS
     ///   - char2UInt8: 文字から文字IDへの対応表
     ///   - exactReadings: 完全一致で探す読みの一覧
     /// - Returns: 読みと表記と品詞IDのキーの一覧
     /// - Throws: 停止中や壊れたシャードの場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func persistedLearningMemoryKeys(
         directoryURL: URL,
         louds: LOUDS,
@@ -300,7 +304,7 @@ struct LongTermLearningMemory {
         return keys
     }
 
-    /// 永続化済み学習メモリを指定範囲だけ列挙する
+    /// 永続化済み学習メモリを指定範囲のみ列挙する
     ///
     /// 末尾まで走査して件数の整合性を確認する
     ///
@@ -310,6 +314,8 @@ struct LongTermLearningMemory {
     ///   - limit: 取得する上限件数
     /// - Returns: 指定範囲のエントリと総件数と次の開始位置
     /// - Throws: 壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func learningMemoryEntries(
         directoryURL: URL,
         offset: Int,
@@ -327,13 +333,15 @@ struct LongTermLearningMemory {
     ///
     /// 末尾まで走査した場合は整合性を確認する
     ///
-    /// 上限で打ち切った場合は件数だけを報告する
+    /// 上限で打ち切った場合は件数のみを報告する
     ///
     /// - Parameters:
     ///   - directoryURL: 学習データの置き場
     ///   - limit: 取得する上限件数
     /// - Returns: 先頭からのエントリと総件数と次の開始位置
     /// - Throws: 壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func learningMemoryEntriesSinglePass(
         directoryURL: URL,
         limit: Int
@@ -350,7 +358,7 @@ struct LongTermLearningMemory {
     ///
     /// ページ取得では上限に達しても末尾まで走査して件数の整合性を確認する
     ///
-    /// 単回取得では上限に達した時点で走査を打ち切り、件数だけを報告する
+    /// 単回取得では上限に達した時点で走査を打ち切り、件数のみを報告する
     ///
     /// - Parameters:
     ///   - directoryURL: 学習データの置き場
@@ -359,6 +367,8 @@ struct LongTermLearningMemory {
     ///   - stoppingWhenPageIsFull: 上限で打ち切る場合はtrue
     /// - Returns: 指定範囲のエントリと総件数と次の開始位置
     /// - Throws: 壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     private static func scanLearningMemoryEntries(
         directoryURL: URL,
         offset: Int,
@@ -453,6 +463,7 @@ struct LongTermLearningMemory {
 
     /// 一時記憶と長期記憶の学習データをマージする
     static func merge(tempTrie: consuming TemporalLearningMemoryTrie, forgetTargets: [DicdataElement] = [], directoryURL: URL, maxMemoryCount: Int, char2UInt8: [Character: UInt8]) throws {
+        // [Hazkey Community Patch]
         let forgetTargetWords = Set(forgetTargets.map { $0.word })
         try merge(
             tempTrie: tempTrie,
@@ -463,9 +474,9 @@ struct LongTermLearningMemory {
         )
     }
 
-    /// 一時記憶と長期記憶を統合し、指定したキーに一致する学習だけを正確に削除する
+    /// 一時記憶と長期記憶を統合し、指定したキーに一致する学習のみを正確に削除する
     ///
-    /// 表記だけが一致する別品詞の語は削除しない
+    /// 表記のみが一致する別品詞の語は削除しない
     ///
     /// - Parameters:
     ///   - tempTrie: 統合する一時記憶
@@ -474,6 +485,8 @@ struct LongTermLearningMemory {
     ///   - maxMemoryCount: 保持する上限件数
     ///   - char2UInt8: 文字から文字IDへの対応表
     /// - Throws: 書き込みに失敗した場合はファイル操作のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     static func mergeExactlyForgetting(tempTrie: consuming TemporalLearningMemoryTrie, target: LearningMemoryKey, directoryURL: URL, maxMemoryCount: Int, char2UInt8: [Character: UInt8]) throws {
         try merge(
             tempTrie: tempTrie,
@@ -485,10 +498,12 @@ struct LongTermLearningMemory {
     }
 
     /// 統合時に取り除く学習データの選び方
+    ///
+    /// - Note: [Hazkey Community Patch]
     private enum ForgetPolicy {
         /// 表記が一致する語を全て取り除く選び方
         case words(Set<String>)
-        /// 読みと表記と品詞IDが一致するものだけを取り除く選び方
+        /// 読みと表記と品詞IDが一致するもののみを取り除く選び方
         case exact(LearningMemoryKey)
 
         /// 指定した語が取り除き対象の場合にtrueを返す
@@ -526,6 +541,7 @@ struct LongTermLearningMemory {
         // 構造:
         // dataCount(UInt32), count, data*count, count, data*count, ...
         // MARK: 読み出しは、`metadataFile`が存在しなかった場合（学習が一切ない場合）に失敗する。
+        // [Hazkey Community Patch]
         // 先頭4バイトの件数すら読めないメタデータも学習が一切ない場合と同じに扱う
         let storedMetadata = (try? Data(contentsOf: metadataFileURL(asTemporaryFile: false, directoryURL: directoryURL))) ?? Data()
         let ltMetadata = storedMetadata.count >= 4 ? storedMetadata : Data([.zero, .zero, .zero, .zero])
@@ -578,7 +594,7 @@ struct LongTermLearningMemory {
 
         // それぞれのシャードに対して処理を行う
         //
-        // 読めない壊れたシャードは飛ばし、そのシャードが持つはずのノード数だけメタデータを読み捨てる
+        // 読めない壊れたシャードは飛ばし、そのシャードが持つはずのノード数分のメタデータのみを読み捨てる
         //
         // 後続のシャードとの対応を保つためである
         //
@@ -689,13 +705,15 @@ struct LongTermLearningMemory {
         ///
         /// 末尾に2を付けたファイルにはこの更新の内容が揃っている
         ///
-        /// 次回の統合が元のファイルの位置へ復元する
+        /// 次回の統合で元のファイルの位置へ復元する
         ///
         /// 呼び出し側は同じ一時記憶を再び統合してはいけない
         ///
         /// 回数が二重に数えられるためである
         ///
         /// 関連値は失敗の原因となったエラー
+        ///
+        /// - Note: [Hazkey Community Patch]
         case interruptedAfterPause(any Error)
     }
 
@@ -776,6 +794,7 @@ struct LongTermLearningMemory {
         }
 
         do {
+            // [Hazkey Community Patch]
             // MARK: 停止標識ファイルを書き出す
             try Data().write(to: pauseFileURL(directoryURL: directoryURL))
 
@@ -952,14 +971,16 @@ struct TemporalLearningMemoryTrie {
         return true
     }
 
-    /// 一時記憶から指定したキーに一致する学習だけを正確に取り除く
+    /// 一時記憶から指定したキーに一致する学習のみを正確に取り除く
     ///
-    /// 表記だけが一致する別品詞の語は残る
+    /// 表記のみが一致する別品詞の語は残る
     ///
     /// - Parameters:
     ///   - target: 削除対象の読みと表記と品詞ID
     ///   - chars: 読みの文字ID列
     /// - Returns: 木をたどれた場合はtrue、存在しない読みの場合はfalse
+    ///
+    /// - Note: [Hazkey Community Patch]
     @discardableResult
     mutating func forget(exactly target: LearningMemoryKey, chars: [UInt8]) -> Bool {
         var index = 0
@@ -1046,12 +1067,14 @@ public struct LearningConfig: Sendable, Equatable {
     var maxMemoryCount: Int = 0
     var memoryURL: URL?
 
-    /// 学習の設定を作る
+    /// 学習の設定を作成する
     ///
     /// - Parameters:
     ///   - learningType: 学習の種類
     ///   - maxMemoryCount: 保持する上限件数
     ///   - memoryURL: 学習データの置き場
+    ///
+    /// - Note: [Hazkey Community Patch]
     public init(learningType: LearningType = .nothing, maxMemoryCount: Int = 0, memoryURL: URL? = nil) {
         self.learningType = learningType
         self.maxMemoryCount = maxMemoryCount
@@ -1102,23 +1125,26 @@ final class LearningManager {
         Self.updateChar2Int8(bundleURL: dictionaryURL, target: &self.char2UInt8)
     }
 
-    /// 学習に実際に使うmemoryの置き場を求める
+    /// 学習に実際に使用する学習データの置き場を求める
     ///
     /// 学習が無効なら参照されないためnilとして扱う
     ///
     /// - Parameter config: 学習の設定
-    /// - Returns: 使う置き場、学習が無効な場合はnil
+    /// - Returns: 使用する置き場、学習が無効な場合はnil
+    ///
+    /// - Note: [Hazkey Community Patch]
     private static func effectiveMemoryURL(of config: LearningConfig) -> URL? {
         config.learningType.needUsingMemory ? config.memoryURL : nil
     }
 
     /// - Returns: Whether cache should be reseted or not.
     func updateConfig(_ newConfig: LearningConfig) -> Bool {
-        // memoryのLOUDS受け渡しはmemoryの置き場に結び付く
+        // [Hazkey Community Patch]
+        // 学習データのLOUDS受け渡しは学習データの置き場に結び付く
         //
         // 置き場が変わったら受け渡しの破棄を要求しないと不整合が起きる
         //
-        // 状態側の置き場だけが新しい置き場に切り替わり、古い置き場で作った木の番号で新しい置き場の断片を読むことになる
+        // 状態側の置き場のみが新しい置き場に切り替わり、古い置き場で作成した木の番号で新しい置き場の断片を読むことになる
         let memoryURLChanged = Self.effectiveMemoryURL(of: self.config) != Self.effectiveMemoryURL(of: newConfig)
         // 更新の必要がなければ何もしない
         if !newConfig.learningType.needUsingMemory {
@@ -1169,7 +1195,7 @@ final class LearningManager {
 
     /// 一時記憶から指定した読みに完全一致する学習メモリのキーを取得する
     ///
-    /// 永続化前の未確定の学習だけを対象とし、ディスクの読み出しは行わない
+    /// 永続化前の未確定の学習のみを対象とし、ディスクの読み出しは行わない
     ///
     /// 同じ読みが複数回指定されても結果は重複しない
     ///
@@ -1177,6 +1203,8 @@ final class LearningManager {
     ///
     /// - Parameter exactReadings: 完全一致で探す読みの一覧
     /// - Returns: 読みと表記と品詞IDのキーの一覧
+    ///
+    /// - Note: [Hazkey Community Patch]
     func pendingLearningMemoryKeys(exactReadings: [String]) -> [PersistedLearningMemoryKey] {
         guard self.enabled else {
             return []
@@ -1352,9 +1380,10 @@ final class LearningManager {
             // マージが済んだので、temporaryMemoryを空にする
             self.temporaryMemory = TemporalLearningMemoryTrie()
         } catch LongTermLearningMemory.UpdateError.interruptedAfterPause(let error) {
+            // [Hazkey Community Patch]
             // 一時記憶の内容は末尾に2を付けたファイルに含まれ、次回の統合で復元される
             //
-            // 二重に学習しないよう空にする
+            // 二重に学習されるのを防ぐため空にする
             self.temporaryMemory = TemporalLearningMemoryTrie()
             debug("LearningManager resetLearning: Failed to save LongTermLearningMemory", error)
         } catch {
@@ -1365,15 +1394,17 @@ final class LearningManager {
         self.memoryCollapsed = LongTermLearningMemory.memoryCollapsed(directoryURL: memoryURL)
     }
 
-    /// 一時記憶と永続化済みの双方から指定したキーに一致する学習だけを正確に削除する
+    /// 一時記憶と永続化済みの双方から指定したキーに一致する学習のみを正確に削除する
     ///
-    /// 永続化の統合は表記一致の古い取り除き方を使わず、読みと表記と品詞IDの一致で行う
+    /// 永続化の統合は表記一致の古い取り除き方を使用せず、読みと表記と品詞IDの一致で行う
     ///
     /// 成功と失敗のいずれでも破壊状態の判定を更新する
     ///
     /// - Parameter target: 削除対象の読みと表記と品詞ID
     /// - Throws: 学習データの置き場が無い場合や書き込みに失敗した場合は列挙時やファイル操作のエラー
-    /// - Note: 学習を更新しない設定でも永続化済みの学習は変換に使われるため、明示的な削除は学習種別によらず実行する
+    /// - Note: 学習を更新しない設定でも永続化済みの学習は変換に使用されるため、明示的な削除は学習種別によらず実行する
+    ///
+    /// - Note: [Hazkey Community Patch]
     func forgetLearningMemory(exactly target: LearningMemoryKey) throws {
         guard let memoryURL = config.memoryURL else {
             throw LearningMemoryEnumerationError.memoryDirectoryUnavailable
@@ -1396,14 +1427,14 @@ final class LearningManager {
         } catch LongTermLearningMemory.UpdateError.interruptedAfterPause(let error) {
             // 一時記憶の内容は末尾に2を付けたファイルに含まれ、次回の統合で復元される
             //
-            // 二重に学習しないよう空にする
+            // 二重に学習されるのを防ぐため空にする
             self.temporaryMemory = TemporalLearningMemoryTrie()
             throw error
         }
         self.temporaryMemory = TemporalLearningMemoryTrie()
     }
 
-    /// 永続化済み学習メモリを指定範囲だけ列挙する
+    /// 永続化済み学習メモリを指定範囲のみ列挙する
     ///
     /// 末尾まで走査して件数の整合性を確認する
     ///
@@ -1412,6 +1443,8 @@ final class LearningManager {
     ///   - limit: 取得する上限件数
     /// - Returns: 指定範囲のエントリと総件数と次の開始位置
     /// - Throws: 学習データの置き場が無い場合や壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     func learningMemoryEntries(offset: Int, limit: Int) throws -> LearningMemoryPage {
         guard let memoryURL = config.memoryURL else {
             throw LearningMemoryEnumerationError.memoryDirectoryUnavailable
@@ -1425,11 +1458,13 @@ final class LearningManager {
 
     /// 永続化済み学習メモリを先頭から上限まで1回の走査で取得する
     ///
-    /// 学習履歴の選択削除ダイアログが全件取得に使う入口である
+    /// 学習履歴の選択削除ダイアログが全件取得に使用する入口である
     ///
     /// - Parameter limit: 取得する上限件数
     /// - Returns: 先頭からのエントリと総件数と次の開始位置
     /// - Throws: 学習データの置き場が無い場合や壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     func learningMemoryEntriesSinglePass(limit: Int) throws -> LearningMemoryPage {
         guard let memoryURL = config.memoryURL else {
             throw LearningMemoryEnumerationError.memoryDirectoryUnavailable
@@ -1444,7 +1479,7 @@ final class LearningManager {
     ///
     /// 失敗時は一時記憶を保持したままエラーを投げ直すため、呼び出し側は再試行できる
     ///
-    /// 停止標識を書き出した後の失敗だけは例外である
+    /// 停止標識を書き出した後の失敗のみ例外である
     ///
     /// 内容が末尾に2を付けたファイルに揃い次回の統合で復元されるため、空にしてから投げ直す
     ///
@@ -1452,8 +1487,10 @@ final class LearningManager {
     ///
     /// 成功と失敗のいずれでも破壊状態の判定を更新する
     ///
-    /// - Returns: 保存が起きた場合はtrue、何もしない場合はfalse
+    /// - Returns: 保存した場合はtrue、何もしない場合はfalse
     /// - Throws: 書き込みに失敗した場合はファイル操作のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
     @discardableResult
     func save() throws -> Bool {
         guard self.config.learningType.needUpdateMemory,
@@ -1472,11 +1509,11 @@ final class LearningManager {
         defer {
             self.memoryCollapsed = LongTermLearningMemory.memoryCollapsed(directoryURL: memoryURL)
         }
-        // 統合が済んだ場合だけ一時記憶を空にする
+        // 統合が済んだ場合のみ一時記憶を空にする
         //
         // 失敗時は保持して投げ直す
         //
-        // 停止標識を書き出した後の失敗だけは例外である
+        // 停止標識を書き出した後の失敗のみが例外である
         //
         // 未保存の内容は末尾に2を付けたファイルに含まれ次回の統合で復元される
         //

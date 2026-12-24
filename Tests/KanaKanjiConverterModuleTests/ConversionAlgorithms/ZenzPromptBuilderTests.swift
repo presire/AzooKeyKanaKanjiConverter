@@ -121,38 +121,28 @@ final class ZenzPromptBuilderTests: XCTestCase {
     }
 
     func testCandidateEvaluationPromptV3EmitsEmptyContextTagOnlyWhenRequested() {
-        let withTag = ZenzPromptBuilder.candidateEvaluationPrompt(
-            input: "ハシ",
-            userDictionaryPrompt: "",
-            versionDependentConfig: .v3(.init()),
-            alwaysEmitContextTag: true
-        )
-        let defaultPrompt = ZenzPromptBuilder.candidateEvaluationPrompt(
-            input: "ハシ",
-            userDictionaryPrompt: "",
-            versionDependentConfig: .v3(.init())
-        )
+        let cases: [(leftSideContext: String?, expectedWithTag: String, expectedDefault: String)] = [
+            (nil, "\u{EE02}\u{EE00}ハシ\u{EE01}", "\u{EE00}ハシ\u{EE01}"),
+            ("昨日", "\u{EE02}昨日\u{EE00}ハシ\u{EE01}", "\u{EE02}昨日\u{EE00}ハシ\u{EE01}"),
+        ]
+        for testCase in cases {
+            let mode = ConvertRequestOptions.ZenzaiV3DependentMode(leftSideContext: testCase.leftSideContext)
+            let withTag = ZenzPromptBuilder.candidateEvaluationPrompt(
+                input: "ハシ",
+                userDictionaryPrompt: "",
+                versionDependentConfig: .v3(mode),
+                alwaysEmitContextTag: true
+            )
+            let defaultPrompt = ZenzPromptBuilder.candidateEvaluationPrompt(
+                input: "ハシ",
+                userDictionaryPrompt: "",
+                versionDependentConfig: .v3(mode)
+            )
 
-        XCTAssertEqual(withTag, "\u{EE02}\u{EE00}ハシ\u{EE01}")
-        XCTAssertEqual(defaultPrompt, "\u{EE00}ハシ\u{EE01}")
-    }
-
-    func testCandidateEvaluationPromptV3WithNonEmptyLeftContextDoesNotDuplicateContextTag() {
-        let mode = ConvertRequestOptions.ZenzaiV3DependentMode(leftSideContext: "昨日")
-        let withTag = ZenzPromptBuilder.candidateEvaluationPrompt(
-            input: "ハシ",
-            userDictionaryPrompt: "",
-            versionDependentConfig: .v3(mode),
-            alwaysEmitContextTag: true
-        )
-        let defaultPrompt = ZenzPromptBuilder.candidateEvaluationPrompt(
-            input: "ハシ",
-            userDictionaryPrompt: "",
-            versionDependentConfig: .v3(mode)
-        )
-
-        XCTAssertEqual(withTag, "\u{EE02}昨日\u{EE00}ハシ\u{EE01}")
-        XCTAssertEqual(withTag, defaultPrompt)
+            let label = "leftSideContext=\(testCase.leftSideContext ?? "nil")"
+            XCTAssertEqual(withTag, testCase.expectedWithTag, label)
+            XCTAssertEqual(defaultPrompt, testCase.expectedDefault, label)
+        }
     }
 
     func testInputPredictionPromptV3EmitsEmptyContextTagOnlyWhenRequested() {

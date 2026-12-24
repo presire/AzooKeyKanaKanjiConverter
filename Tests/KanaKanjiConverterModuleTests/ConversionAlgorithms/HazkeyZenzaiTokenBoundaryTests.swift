@@ -1,9 +1,10 @@
 @testable import KanaKanjiConverterModule
 import XCTest
 
-/// Zenzaiの候補評価で、予測トークンと候補のトークンの区切りだけが食い違う場合の判定を検証する
+// [Hazkey Community Patch]
+/// Zenzaiの候補評価で、予測トークンと候補のトークンの区切りのみが食い違う場合の判定を検証する
 ///
-/// 実モデルは使わず、ZenzCandidateEvaluator.argmaxPieceAlignment(candidateRemainder:candidatePiece:maxPiece:) を直接検証する
+/// 実モデルは使用せず、ZenzCandidateEvaluator.argmaxPieceAlignment(candidateRemainder:candidatePiece:maxPiece:)を直接検証する
 /// 長い候補の先頭のみを先に評価する範囲 (headEvaluationEnd) も検証する
 final class HazkeyZenzaiTokenBoundaryTests: XCTestCase {
     private func alignment(remainder: String, candidate: String, max: [UInt8]) -> ZenzCandidateEvaluator.ArgmaxPieceAlignment {
@@ -14,21 +15,34 @@ final class HazkeyZenzaiTokenBoundaryTests: XCTestCase {
         )
     }
 
-    /// 予測「短」が候補のトークン「短期」の先頭なら、残りを区切り直す
-    func testShorterPredictionRetokenizes() {
-        XCTAssertEqual(alignment(remainder: "短期的な", candidate: "短期", max: Array("短".utf8)), .retokenize(remainder: "期的な"))
-    }
-
-    /// 予測「にした」が候補のトークン「に」より長くても、候補の残りの先頭なら区切り直す
-    func testLongerPredictionRetokenizes() {
-        XCTAssertEqual(alignment(remainder: "にしたもの", candidate: "に", max: Array("にした".utf8)), .retokenize(remainder: "もの"))
-        XCTAssertEqual(alignment(remainder: "にした", candidate: "に", max: Array("にした".utf8)), .retokenize(remainder: ""))
-    }
-
-    /// 予測が候補の残りと食い違う場合と、候補が予測より短い場合は区切り直さない
-    func testDivergentPredictionIsMismatch() {
-        XCTAssertEqual(alignment(remainder: "からホクトラ", candidate: "から", max: Array("から北".utf8)), .mismatch)
-        XCTAssertEqual(alignment(remainder: "から", candidate: "から", max: Array("から北".utf8)), .mismatch)
+    /// 予測トークンが候補の残りの先頭と一致すれば区切り直し、一致しなければ不一致を返す
+    func testArgmaxPieceAlignmentRetokenizesOrMismatches() {
+        let cases: [
+            (
+                remainder: String,
+                candidate: String,
+                max: String,
+                expected: ZenzCandidateEvaluator.ArgmaxPieceAlignment,
+                label: String
+            )
+        ] = [
+            ("短期的な", "短期", "短", .retokenize(remainder: "期的な"), "shorter prediction"),
+            ("にしたもの", "に", "にした", .retokenize(remainder: "もの"), "longer prediction with remaining candidate"),
+            ("にした", "に", "にした", .retokenize(remainder: ""), "longer prediction consumes candidate"),
+            ("からホクトラ", "から", "から北", .mismatch, "divergent prediction"),
+            ("から", "から", "から北", .mismatch, "candidate shorter than prediction"),
+        ]
+        for testCase in cases {
+            XCTAssertEqual(
+                alignment(
+                    remainder: testCase.remainder,
+                    candidate: testCase.candidate,
+                    max: Array(testCase.max.utf8)
+                ),
+                testCase.expected,
+                testCase.label
+            )
+        }
     }
 
     /// 予測が文字の途中で切れるバイト片なら区切り直さない

@@ -15,8 +15,11 @@ extension Kana2Kanji {
     /// - Parameters:
     ///   - inputData: 入力データ。
     ///   - N_best: N_best。
-    ///   - reusesForwardStates: `preprocessedLattice`の各ノードに残る前回の計算結果を再利用する。結果は再利用しない場合と同じになる。
-    ///     `preprocessedLattice`は、同じ入力のラティスか`buildLatticeWithIncrementalCache`で更新したラティスに限る (残したノードより手前へノードを加除したラティスでは古い結果を復元する)。
+    ///   - reusesForwardStates: 渡されたラティスの各ノードに残る前回の計算結果を再利用する
+    ///
+    ///     結果は再利用しない場合と同じになる
+    ///
+    ///     渡すラティスは、同じ入力のラティスかbuildLatticeWithIncrementalCacheで更新したラティスに限る (残したノードより手前へノードを加除したラティスでは古い結果を復元する)
     /// - Returns:
     ///   変換候補。
     /// ### 実装状況
@@ -29,6 +32,8 @@ extension Kana2Kanji {
     /// (3)(1)のregisterされた結果をresultノードに追加していく。この際EOSとの連接計算を行っておく。
     ///
     /// (4)ノードをアップデートした上で返却する。
+    ///
+    /// - Note: [Hazkey Community Patch]
     func kana2lattice_all(
         _ inputData: ComposingText,
         N_best: Int,
@@ -117,8 +122,9 @@ extension Kana2Kanji {
     }
 
     // [Hazkey Community Patch]
-    /// `kana2lattice_all`の探索のうち、前回から変わらないノードの計算を省く
-    /// 遷移元が1つでも変わった位置は全て計算し直し、残りの位置は新しいノードへの遷移だけを計算する
+    /// 全体の探索のうち、前回から変わらないノードの計算を省く
+    ///
+    /// 遷移元が1つでも変わった位置は全て再計算し、残りの位置は新しいノードへの遷移のみを計算する
     private func searchReusingForwardStates(
         lattice: Lattice,
         latticeIndices: [LatticeDualIndexMap.DualIndex],
@@ -153,7 +159,7 @@ extension Kana2Kanji {
         for index in latticeIndices {
             let isHead = index.inputIndex == 0 && index.surfaceIndex == 0
             for node in lattice[index: index] {
-                // この位置へ至るノードは全て処理済みなので、prevsは以後変わらない
+                // この位置へ至るノードは全て処理済みなので、このノードへ至る経路は以後変わらない
                 if node.unconstrainedForward == nil {
                     node.unconstrainedForward = .init(startIndex: index, nBest: nBest, prevs: node.prevs)
                 }

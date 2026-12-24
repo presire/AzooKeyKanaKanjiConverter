@@ -4,8 +4,8 @@ import Foundation
 import XCTest
 
 // [Hazkey Community Patch]
-// 読みの末尾に未確定のローマ字 (例: ばn) が残る入力でも動的ユーザ辞書の語を予測候補に出すことの回帰テストをまとめる
-// システム辞書は末尾のローマ字をInputTableのpossibleNextsで展開して引くが、動的ユーザ辞書は未展開のまま前方一致させていた
+// 読みの末尾に未確定のローマ字 (例:ばn) が残る入力でも動的ユーザ辞書の語を予測候補に出すことの回帰テストをまとめる
+// システム辞書は末尾のローマ字をInputTableの後続候補の表で展開して引くが、動的ユーザ辞書は未展開のまま前方一致させていた
 // そのため、"ばん"で登録した語がbanでは出なかった
 /// 末尾ローマ字残りの入力での動的ユーザ辞書予測の回帰テストをまとめる
 ///
@@ -18,14 +18,14 @@ final class HazkeyTrailingRomanUserDictionaryTests: XCTestCase {
     /// - Parameters:
     ///   - composingText: 入力先の組成テキスト
     ///   - sequence: 打鍵列
-    ///   - inputStyle: ローマ字かな変換などの入力方式
+    ///   - inputStyle: ローマ字かな変換等の入力方式
     private func sequentialInput(_ composingText: inout ComposingText, sequence: String, inputStyle: KanaKanjiConverterModule.InputStyle) {
         for char in sequence {
             composingText.insertAtCursorPosition(String(char), inputStyle: inputStyle)
         }
     }
 
-    /// 検証用の変換要求を作る
+    /// 検証用の変換要求を作成する
     ///
     /// 予測は手動混合に固定し、学習や誤字訂正の影響を除く
     ///
@@ -52,7 +52,7 @@ final class HazkeyTrailingRomanUserDictionaryTests: XCTestCase {
         )
     }
 
-    /// 検証用の動的ユーザ辞書を作る
+    /// 検証用の動的ユーザ辞書を作成する
     ///
     /// "ん"で終わる読みと長い読みと英字混じりの読みを含み、各展開条件を1つの辞書で検証する
     ///
@@ -68,11 +68,11 @@ final class HazkeyTrailingRomanUserDictionaryTests: XCTestCase {
 
     /// 打鍵列の予測候補表記列を求める
     ///
-    /// 動的ユーザ辞書を読み込んだ変換器へ1文字ずつ入力して、予測結果だけを取り出す
+    /// 動的ユーザ辞書を読み込んだ変換器へ1文字ずつ入力して、予測結果のみを取り出す
     ///
     /// - Parameters:
     ///   - sequence: 打鍵列
-    ///   - inputStyle: ローマ字かな変換などの入力方式
+    ///   - inputStyle: ローマ字かな変換等の入力方式
     /// - Returns: 予測候補の表記列
     private func predictionTexts(for sequence: String, inputStyle: KanaKanjiConverterModule.InputStyle) -> [String] {
         let converter = KanaKanjiConverter.withDefaultDictionary()
@@ -84,19 +84,19 @@ final class HazkeyTrailingRomanUserDictionaryTests: XCTestCase {
 
     /// 末尾n1つでも登録語が予測候補に出ることを検証する
     ///
-    /// roman2kanaとmappedのどちらの入力方式でも成り立つ
-    func testUserDictionaryWordEndingWithNIsPredictedFromSingleTrailingN() {
-        for inputStyle: KanaKanjiConverterModule.InputStyle in [.roman2kana, .mapped(id: .defaultRomanToKana)] {
-            XCTAssertTrue(self.predictionTexts(for: "ban", inputStyle: inputStyle).contains("登録版"), "\(inputStyle)")
-            XCTAssertTrue(self.predictionTexts(for: "ran", inputStyle: inputStyle).contains("登録蘭"), "\(inputStyle)")
-        }
-    }
-
-    /// 末尾展開で前方一致の長い語も出ることを検証する
+    /// ローマ字かな変換と変換表を使用する入力方式のどちらでも成り立つ
     ///
-    /// 末尾ローマ字の展開で長い読みの語まで届く
-    func testLongerUserDictionaryWordIsPredictedFromSingleTrailingN() {
-        XCTAssertTrue(self.predictionTexts(for: "ban", inputStyle: .roman2kana).contains("登録番組"))
+    /// 末尾ローマ字の展開で前方一致の長い読みの語まで届く
+    func testUserDictionaryWordsArePredictedFromSingleTrailingN() {
+        for (sequence, inputStyle, expected) in [
+            ("ban", KanaKanjiConverterModule.InputStyle.roman2kana, ["登録版", "登録番組"]),
+            ("ran", KanaKanjiConverterModule.InputStyle.roman2kana, ["登録蘭"]),
+            ("ban", KanaKanjiConverterModule.InputStyle.mapped(id: .defaultRomanToKana), ["登録版"]),
+            ("ran", KanaKanjiConverterModule.InputStyle.mapped(id: .defaultRomanToKana), ["登録蘭"]),
+        ] {
+            let texts = self.predictionTexts(for: sequence, inputStyle: inputStyle)
+            XCTAssertTrue(expected.allSatisfy { texts.contains($0) }, "\(sequence) \(inputStyle) \(expected) \(texts)")
+        }
     }
 
     /// nnまで入力しても従来どおり予測することを検証する

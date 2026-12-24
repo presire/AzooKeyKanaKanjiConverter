@@ -2,13 +2,14 @@
 import SwiftUtils
 import XCTest
 
+// [Hazkey Community Patch]
 /// 読み取り専用の補助LOUDS辞書のテストをまとめる
 ///
 /// 補助辞書は住所辞書や工学用語辞書が利用し、システム辞書とcharID.chidとcbとmm.binaryを共有する
 ///
-/// loudsだけを別ディレクトリに持ち、名前空間付き識別子で分離する
+/// loudsのみを別ディレクトリに持ち、名前空間付き識別子で分離する
 final class SupplementalDictionaryTests: XCTestCase {
-    /// 辞書模擬のURLを返す
+    /// モック辞書のURLを返す
     private var dictionaryMockURL: URL {
         Bundle.module.resourceURL!.standardizedFileURL.appendingPathComponent("DictionaryMock", isDirectory: true)
     }
@@ -20,7 +21,7 @@ final class SupplementalDictionaryTests: XCTestCase {
 
     /// 生成した一時ディレクトリを削除する
     ///
-    /// 他のテストへ作業域が漏れないようにする
+    /// 作業用のファイルを他のテストへ残さない
     override func tearDown() {
         for url in self.createdDirectories {
             try? FileManager.default.removeItem(at: url)
@@ -39,7 +40,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         )
     }
 
-    /// 文字からIDへの照合表を作る
+    /// 文字からIDへの照合表を作成する
     ///
     /// - Returns: DictionaryMockと同一順序の文字ID対応
     private func systemCharIDs() throws -> [Character: UInt8] {
@@ -59,9 +60,9 @@ final class SupplementalDictionaryTests: XCTestCase {
         ruby.compactMap { map[$0] }
     }
 
-    /// 先頭カナ別破片のLOUDS辞書を一時ディレクトリに生成する
+    /// 先頭カナごとに破片を分けたLOUDS辞書を一時ディレクトリに生成する
     ///
-    /// DictionaryMockは識別子を逃避しない旧命名 (シ.louds) のため、DicdataStore経由の検索には使えない
+    /// DictionaryMockは識別子をエスケープしない旧命名 (シ.louds) のため、DicdataStore経由の検索には使用できない
     ///
     /// テスト用のシステム辞書もここで生成する
     ///
@@ -102,15 +103,12 @@ final class SupplementalDictionaryTests: XCTestCase {
         return root
     }
 
-    /// 旧単一API用の補助辞書を作る
+    /// 旧単一API用の補助辞書を作成する
     ///
     /// - Parameter entries: 書き込む辞書要素列
     /// - Returns: 生成した補助辞書のURL
-    private func makeSupplementalDictionary(
-        entries: [DicdataElement],
-        charIDText: String? = nil
-    ) throws -> URL {
-        try self.makeShardedDictionary(entries: entries, name: "SupplementalDictionary", charIDText: charIDText)
+    private func makeSupplementalDictionary(entries: [DicdataElement]) throws -> URL {
+        try self.makeShardedDictionary(entries: entries, name: "SupplementalDictionary")
     }
 
     /// 検証用のシステム辞書語を返す
@@ -125,7 +123,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         ]
     }
 
-    /// 検証用のシステム辞書を作る
+    /// 検証用のシステム辞書を作成する
     ///
     /// - Returns: 生成したシステム辞書のURL
     private func makeSystemDictionary() throws -> URL {
@@ -157,7 +155,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         _ store: DicdataStore,
         state: DicdataStoreState,
         perfectMatch ruby: String,
-        sourceID: String = DicdataStore.legacySupplementalSourceID,
+        sourceID: String,
         map: [Character: UInt8]
     ) -> Set<String> {
         let query = DicdataStore.supplementalQuery(String(ruby.first!), sourceID: sourceID)
@@ -196,222 +194,22 @@ final class SupplementalDictionaryTests: XCTestCase {
         Set(self.latticeData(store, state: state, reading: reading).map { $0.word })
     }
 
-    // MARK: - 収録と参加
-
-    /// 補助語が名前空間付き識別子で読めることを検証する
-    ///
-    /// 補助辞書の語が自分の出所の木から正しく読める
-    func testSupplementalEntryIsReadableThroughNamespacedIdentifier() throws {
-        let map = try self.systemCharIDs()
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let store = DicdataStore(dictionaryURL: self.dictionaryMockURL, supplementalDictionaryURL: supplementalURL)
-        XCTAssertTrue(store.hasSupplementalDictionary)
-        let state = store.prepareState()
-
-        XCTAssertEqual(self.words(store, state: state, perfectMatch: "ヒトツヤ", map: map), ["一ツ家"])
-        XCTAssertEqual(self.words(store, state: state, perfectMatch: "カミイナグンタツノマチ", map: map), ["上伊那郡辰野町"])
-    }
-
-    /// 補助語がラティス検索に参加することを検証する
-    ///
-    /// ひとつやの変換に一ツ家が現れる
-    func testSupplementalEntryParticipatesInLatticeLookup() throws {
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let store = DicdataStore(dictionaryURL: self.dictionaryMockURL, supplementalDictionaryURL: supplementalURL)
-        let state = store.prepareState()
-
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "ひとつや").contains("一ツ家"))
-    }
-
-    /// 補助語が予測に出ることを検証する
-    ///
-    /// 前方一致の予測でも補助辞書の語を拾う
-    func testSupplementalEntryParticipatesInPrediction() throws {
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let store = DicdataStore(dictionaryURL: self.dictionaryMockURL, supplementalDictionaryURL: supplementalURL)
-        let state = store.prepareState()
-
-        let predicted = Set(store.getPredictionLOUDSDicdata(key: "ヒトツ", state: state).map { $0.word })
-        XCTAssertTrue(predicted.contains("一ツ家"), "prediction did not include the supplemental entry: \(predicted)")
-    }
+    // MARK: - 単一の補助辞書
 
     /// 補助語が辞書由来の印を持たないことを検証する
     ///
-    /// 補助辞書の語は利用者辞書でも学習語でもないため、付随情報は空のままである
+    /// 補助辞書の語は利用者辞書でも学習語でもないため、付随情報は空のまま
     func testSupplementalEntriesAreNotMarkedAsUserDictionaryOrLearned() throws {
         let map = try self.systemCharIDs()
         let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
         let store = DicdataStore(dictionaryURL: self.dictionaryMockURL, supplementalDictionaryURL: supplementalURL)
         let state = store.prepareState()
 
-        let query = DicdataStore.supplementalQuery("ヒ")
+        let query = DicdataStore.supplementalQuery("ヒ", sourceID: DicdataStore.legacySupplementalSourceID)
         let indices = store.perfectMatchingSearch(query: query, charIDs: self.charIDs("ヒトツヤ", map), state: state)
         let data = store.getDicdataFromLoudstxt3(identifier: query, indices: indices, state: state)
         XCTAssertFalse(data.isEmpty)
         XCTAssertTrue(data.allSatisfy { $0.metadata == .empty })
-    }
-
-    // MARK: - トグル
-
-    /// 無効化した補助辞書の語が出ないことを検証する
-    ///
-    /// 完全一致とラティスと予測の3経路とも補助語を出さない
-    func testDisabledSupplementalDictionaryYieldsNoSupplementalEntry() throws {
-        let map = try self.systemCharIDs()
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let store = DicdataStore(dictionaryURL: self.dictionaryMockURL, supplementalDictionaryURL: supplementalURL)
-        let state = store.prepareState()
-        state.updateSupplementalDictionaryEnabled(false)
-
-        XCTAssertTrue(self.words(store, state: state, perfectMatch: "ヒトツヤ", map: map).isEmpty)
-        XCTAssertFalse(self.latticeWords(store, state: state, reading: "ひとつや").contains("一ツ家"))
-        XCTAssertFalse(Set(store.getPredictionLOUDSDicdata(key: "ヒトツ", state: state).map { $0.word }).contains("一ツ家"))
-    }
-
-    /// 補助辞書を再有効化できることを検証する
-    ///
-    /// 保管を作り直さずに旗の切り替えだけで反映される
-    func testSupplementalDictionaryCanBeReEnabledWithoutRebuildingTheStore() throws {
-        let map = try self.systemCharIDs()
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let store = DicdataStore(dictionaryURL: self.dictionaryMockURL, supplementalDictionaryURL: supplementalURL)
-        let state = store.prepareState()
-
-        state.updateSupplementalDictionaryEnabled(false)
-        XCTAssertTrue(self.words(store, state: state, perfectMatch: "ヒトツヤ", map: map).isEmpty)
-        state.updateSupplementalDictionaryEnabled(true)
-        XCTAssertEqual(self.words(store, state: state, perfectMatch: "ヒトツヤ", map: map), ["一ツ家"])
-    }
-
-    // MARK: - 縮退
-
-    /// 補助辞書の欠落時に通常変換が保たれることを検証する
-    ///
-    /// 存在しない補助先では補助だけが無効になり、システム辞書の語は出続ける
-    func testMissingSupplementalDirectoryDisablesOnlyTheSupplementalDictionary() throws {
-        let systemURL = try self.makeSystemDictionary()
-        let missingURL = URL(fileURLWithPath: "/nonexistent/hazkey-address-dictionary")
-        let store = DicdataStore(dictionaryURL: systemURL, supplementalDictionaryURL: missingURL)
-        XCTAssertFalse(store.hasSupplementalDictionary)
-        let state = store.prepareState()
-
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しお").isSuperset(of: ["潮", "塩"]))
-    }
-
-    /// 照合表の不一致時に通常変換が保たれることを検証する
-    ///
-    /// 照合用スタンプが合わない補助だけが無効になり、システム辞書の語は出続ける
-    func testCharIDStampMismatchDisablesOnlyTheSupplementalDictionary() throws {
-        let map = try self.systemCharIDs()
-        let systemURL = try self.makeSystemDictionary()
-        let mismatched = String(try self.systemCharIDText().dropLast(3))
-        let supplementalURL = try self.makeSupplementalDictionary(
-            entries: self.addressEntries(),
-            charIDText: mismatched
-        )
-        let store = DicdataStore(dictionaryURL: systemURL, supplementalDictionaryURL: supplementalURL)
-        XCTAssertFalse(store.hasSupplementalDictionary)
-        let state = store.prepareState()
-
-        XCTAssertTrue(self.words(store, state: state, perfectMatch: "ヒトツヤ", map: map).isEmpty)
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しお").isSuperset(of: ["潮", "塩"]))
-    }
-
-    /// 照合表の欠落時に補助なしとして扱うことを検証する
-    ///
-    /// 照合用スタンプが無い補助辞書は読み込まず、通常変換に影響しない
-    func testMissingCharIDStampDisablesOnlyTheSupplementalDictionary() throws {
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        try FileManager.default.removeItem(
-            at: supplementalURL.appendingPathComponent("louds/charID.chid", isDirectory: false)
-        )
-        let store = DicdataStore(dictionaryURL: self.dictionaryMockURL, supplementalDictionaryURL: supplementalURL)
-        XCTAssertFalse(store.hasSupplementalDictionary)
-    }
-
-    /// 補助破片の破損時に通常変換が保たれることを検証する
-    ///
-    /// 中身を壊した補助破片は読まず、システム辞書の語は出続ける
-    func testCorruptedSupplementalShardLeavesSystemDictionaryIntact() throws {
-        let map = try self.systemCharIDs()
-        let systemURL = try self.makeSystemDictionary()
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let loudsDirectory = supplementalURL.appendingPathComponent("louds", isDirectory: true)
-        for url in try FileManager.default.contentsOfDirectory(at: loudsDirectory, includingPropertiesForKeys: nil)
-        where url.pathExtension == "loudstxt3" {
-            try Data([0xFF, 0xFE, 0xFD]).write(to: url)
-        }
-        let store = DicdataStore(dictionaryURL: systemURL, supplementalDictionaryURL: supplementalURL)
-        let state = store.prepareState()
-
-        XCTAssertTrue(self.words(store, state: state, perfectMatch: "ヒトツヤ", map: map).isEmpty)
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しお").isSuperset(of: ["潮", "塩"]))
-    }
-
-    /// 補助破片の切り詰め時に通常変換が保たれることを検証する
-    ///
-    /// 途中で切れた補助破片は読まず、システム辞書の語は出続ける
-    func testTruncatedSupplementalShardLeavesSystemDictionaryIntact() throws {
-        let map = try self.systemCharIDs()
-        let systemURL = try self.makeSystemDictionary()
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let loudsDirectory = supplementalURL.appendingPathComponent("louds", isDirectory: true)
-        for url in try FileManager.default.contentsOfDirectory(at: loudsDirectory, includingPropertiesForKeys: nil)
-        where url.pathExtension == "loudstxt3" {
-            let original = try Data(contentsOf: url)
-            try original.prefix(original.count / 3).write(to: url)
-        }
-        let store = DicdataStore(dictionaryURL: systemURL, supplementalDictionaryURL: supplementalURL)
-        let state = store.prepareState()
-
-        XCTAssertTrue(self.words(store, state: state, perfectMatch: "ヒトツヤ", map: map).isEmpty)
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しお").isSuperset(of: ["潮", "塩"]))
-    }
-
-    // MARK: - システム辞書との分離
-
-    /// 同じ先頭文字の補助破片が本体破片を隠さないことを検証する
-    ///
-    /// 同じ先頭文字でも本体と補助は別の木を引き、互いの語を混ぜない
-    func testSupplementalShardDoesNotShadowSystemShardOfTheSameFirstCharacter() throws {
-        let map = try self.systemCharIDs()
-        let systemURL = try self.makeSystemDictionary()
-        // システム辞書と同じ先頭文字「シ」を補助辞書にも持たせ、シャードの取り違えを検出する
-        let supplementalURL = try self.makeSupplementalDictionary(entries: [
-            DicdataElement(word: "汐入", ruby: "シオイリ", lcid: 1293, rcid: 1293, mid: 501, value: -15.5)
-        ])
-
-        let store = DicdataStore(dictionaryURL: systemURL, supplementalDictionaryURL: supplementalURL)
-        let state = store.prepareState()
-        XCTAssertTrue(store.hasSupplementalDictionary)
-
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しお").isSuperset(of: ["潮", "塩"]))
-        XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", map: map), ["汐入"])
-
-        let systemIndices = store.perfectMatchingSearch(query: "シ", charIDs: self.charIDs("シオ", map), state: state)
-        let systemWords = Set(store.getDicdataFromLoudstxt3(identifier: "シ", indices: systemIndices, state: state).map { $0.word })
-        XCTAssertTrue(systemWords.isSuperset(of: ["潮", "塩"]))
-        XCTAssertFalse(systemWords.contains("汐入"))
-    }
-
-    /// 先読みした本体破片を補助照会に使わないことを検証する
-    ///
-    /// 辞書先読み時も補助照会は自分の出所の木を引き、本体の語と混ざらない
-    func testPreloadedSystemShardCacheIsNotReadForSupplementalQueries() throws {
-        let map = try self.systemCharIDs()
-        let systemURL = try self.makeSystemDictionary()
-        let supplementalURL = try self.makeSupplementalDictionary(entries: [
-            DicdataElement(word: "汐入", ruby: "シオイリ", lcid: 1293, rcid: 1293, mid: 501, value: -15.5)
-        ])
-        let store = DicdataStore(dictionaryURL: systemURL, supplementalDictionaryURL: supplementalURL, preloadDictionary: true)
-        let state = store.prepareState()
-
-        XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", map: map), ["汐入"])
-        XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオ", map: map).isEmpty)
-        let systemIndices = store.perfectMatchingSearch(query: "シ", charIDs: self.charIDs("シオ", map), state: state)
-        let systemWords = Set(store.getDicdataFromLoudstxt3(identifier: "シ", indices: systemIndices, state: state).map { $0.word })
-        XCTAssertEqual(systemWords, ["潮", "塩"])
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しおいり").contains("汐入"))
     }
 
     /// 補助なしの保管が従来どおり動くことを検証する
@@ -422,35 +220,13 @@ final class SupplementalDictionaryTests: XCTestCase {
         let store = DicdataStore(dictionaryURL: systemURL)
         XCTAssertFalse(store.hasSupplementalDictionary)
         let state = store.prepareState()
-        XCTAssertNil(store.loadLOUDS(query: DicdataStore.supplementalQuery("ヒ"), state: state))
+        XCTAssertNil(store.loadLOUDS(query: DicdataStore.supplementalQuery("ヒ", sourceID: DicdataStore.legacySupplementalSourceID), state: state))
         XCTAssertTrue(self.latticeWords(store, state: state, reading: "しお").isSuperset(of: ["潮", "塩"]))
-    }
-
-    // MARK: - KanaKanjiConverter 経由
-
-    /// 旧単一APIの可用性と切り替えが動くことを検証する
-    ///
-    /// 変換器越しに補助の有無が分かり、旗の切り替えが反映される
-    func testConverterExposesSupplementalDictionaryAvailabilityAndToggle() throws {
-        let supplementalURL = try self.makeSupplementalDictionary(entries: self.addressEntries())
-        let converter = KanaKanjiConverter(
-            dictionaryURL: self.dictionaryMockURL,
-            supplementalDictionaryURL: supplementalURL
-        )
-        XCTAssertTrue(converter.isSupplementalDictionaryAvailable)
-        converter.setSupplementalDictionaryEnabled(false)
-        converter.setSupplementalDictionaryEnabled(true)
-
-        let missing = KanaKanjiConverter(
-            dictionaryURL: self.dictionaryMockURL,
-            supplementalDictionaryURL: URL(fileURLWithPath: "/nonexistent/hazkey-address-dictionary")
-        )
-        XCTAssertFalse(missing.isSupplementalDictionaryAvailable)
     }
 
     // MARK: - 複数ソース
 
-    /// 住所出所の検証辞書を作る
+    /// 住所出所の検証辞書を作成する
     ///
     /// 汐入の1語で、地名一般の品詞を持つ
     ///
@@ -462,7 +238,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         )
     }
 
-    /// 工学辞書の検証語を作る
+    /// 工学辞書の検証語を作成する
     ///
     /// 住所辞書と同じ先頭文字と木の形を持たせ、節番号が一致しても取り違えないことを検出する
     ///
@@ -476,7 +252,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         )
     }
 
-    /// 複数出所の辞書保管を作る
+    /// 複数出所の辞書保管を作成する
     ///
     /// 住所と工学の2出所を宣言順に登録する
     ///
@@ -484,57 +260,63 @@ final class SupplementalDictionaryTests: XCTestCase {
     ///   - systemURL: 本体辞書のURL
     ///   - addressURL: 住所辞書のURL
     ///   - engineeringURL: 工学辞書のURL
+    ///   - reversesDeclarationOrder: 工学を先に宣言するかどうか
     ///   - preloadDictionary: 辞書を先読みするかどうか
     /// - Returns: 複数出所の辞書保管
     private func makeMultiSourceStore(
         systemURL: URL,
         addressURL: URL?,
         engineeringURL: URL?,
+        reversesDeclarationOrder: Bool = false,
         preloadDictionary: Bool = false
     ) throws -> DicdataStore {
-        try DicdataStore(
+        let sources = [
+            SupplementalDictionarySource(id: "address", directoryURL: addressURL),
+            SupplementalDictionarySource(id: "engineering", directoryURL: engineeringURL)
+        ]
+        return try DicdataStore(
             dictionaryURL: systemURL,
-            supplementalDictionaries: [
-                SupplementalDictionarySource(id: "address", directoryURL: addressURL),
-                SupplementalDictionarySource(id: "engineering", directoryURL: engineeringURL)
-            ],
+            supplementalDictionaries: reversesDeclarationOrder ? sources.reversed() : sources,
             preloadDictionary: preloadDictionary
         )
     }
 
-    /// 同じ先頭文字の出所が自分の木を引くことを検証する
+    /// 同じ先頭文字の出所が自分の木を参照することを検証する
     ///
-    /// 節番号が一致しても出所を取り違えず、先読みの有無の両方で成り立つ
+    /// 節番号が一致しても本体や他の出所と取り違えず、先読みの有無と宣言順に依存しない
     func testSourcesSharingAFirstCharacterResolveToTheirOwnTrees() throws {
         let map = try self.systemCharIDs()
         let systemURL = try self.makeSystemDictionary()
         let addressURL = try self.makeAddressDictionary()
         let engineeringURL = try self.makeEngineeringDictionary()
 
-        for preload in [false, true] {
+        for (preload, reversesOrder) in [(false, false), (true, false), (false, true)] {
+            let label = "preload=\(preload) reversesOrder=\(reversesOrder)"
             let store = try self.makeMultiSourceStore(
                 systemURL: systemURL,
                 addressURL: addressURL,
                 engineeringURL: engineeringURL,
+                reversesDeclarationOrder: reversesOrder,
                 preloadDictionary: preload
             )
             let state = store.prepareState()
 
-            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "address", map: map), ["汐入"])
-            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "engineering", map: map), ["Shiokara"])
-            XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "address", map: map).isEmpty)
-            XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "engineering", map: map).isEmpty)
+            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "address", map: map), ["汐入"], label)
+            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "engineering", map: map), ["Shiokara"], label)
+            XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "address", map: map).isEmpty, label)
+            XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "engineering", map: map).isEmpty, label)
+            XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオ", sourceID: "address", map: map).isEmpty, label)
 
             let iri = self.latticeWords(store, state: state, reading: "しおいり")
-            XCTAssertTrue(iri.isSuperset(of: ["汐入", "潮", "塩"]), "preload=\(preload): \(iri)")
-            XCTAssertFalse(iri.contains("Shiokara"))
+            XCTAssertTrue(iri.isSuperset(of: ["汐入", "潮", "塩"]), "\(label): \(iri)")
+            XCTAssertFalse(iri.contains("Shiokara"), label)
             let kara = self.latticeWords(store, state: state, reading: "しおから")
-            XCTAssertTrue(kara.isSuperset(of: ["Shiokara", "潮", "塩"]), "preload=\(preload): \(kara)")
-            XCTAssertFalse(kara.contains("汐入"))
+            XCTAssertTrue(kara.isSuperset(of: ["Shiokara", "潮", "塩"]), "\(label): \(kara)")
+            XCTAssertFalse(kara.contains("汐入"), label)
 
             let systemIndices = store.perfectMatchingSearch(query: "シ", charIDs: self.charIDs("シオ", map), state: state)
             let systemWords = Set(store.getDicdataFromLoudstxt3(identifier: "シ", indices: systemIndices, state: state).map { $0.word })
-            XCTAssertEqual(systemWords, ["潮", "塩"])
+            XCTAssertEqual(systemWords, ["潮", "塩"], label)
         }
     }
 
@@ -555,8 +337,9 @@ final class SupplementalDictionaryTests: XCTestCase {
 
     /// 出所ごとの切り替えが独立であることを検証する
     ///
-    /// 片方を切っても他方は出続け、可用性の表示は切り替えと連動しない
+    /// 片方を切っても他方は出続け、可用性は切り替えと連動しない
     func testEachSourceIsToggledIndependently() throws {
+        let map = try self.systemCharIDs()
         let store = try self.makeMultiSourceStore(
             systemURL: try self.makeSystemDictionary(),
             addressURL: try self.makeAddressDictionary(),
@@ -565,6 +348,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         let state = store.prepareState()
 
         XCTAssertTrue(state.updateSupplementalDictionaryEnabled(false, for: "engineering"))
+        XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "engineering", map: map).isEmpty)
         XCTAssertTrue(self.latticeWords(store, state: state, reading: "しおいり").contains("汐入"))
         XCTAssertFalse(self.latticeWords(store, state: state, reading: "しおから").contains("Shiokara"))
         let predictedWithoutEngineering = Set(store.getPredictionLOUDSDicdata(key: "シオ", state: state).map { $0.word })
@@ -581,7 +365,7 @@ final class SupplementalDictionaryTests: XCTestCase {
 
     /// 切り替えが状態単位であることを検証する
     ///
-    /// 有効旗は辞書状態ごとに持つため、同じ保管を分け合う別の状態には影響しない
+    /// 有効フラグは辞書状態ごとに持つため、同じ保管を共有する別の状態には影響しない
     func testToggleOnOneStateDoesNotAffectAnotherStateSharingTheStore() throws {
         let store = try self.makeMultiSourceStore(
             systemURL: try self.makeSystemDictionary(),
@@ -597,40 +381,38 @@ final class SupplementalDictionaryTests: XCTestCase {
         XCTAssertFalse(self.latticeWords(store, state: disabled, reading: "しおから").contains("Shiokara"))
     }
 
-    /// 照合表の不一致が出所単位で無効化することを検証する
+    /// 利用できない出所がその出所のみを無効化することを検証する
     ///
-    /// 合わない出所だけが無効になり、他の出所の語は出続ける
-    func testStampMismatchDisablesOnlyThatSource() throws {
-        let mismatched = String(try self.systemCharIDText().dropLast(3))
-        let store = try self.makeMultiSourceStore(
-            systemURL: try self.makeSystemDictionary(),
-            addressURL: try self.makeAddressDictionary(),
-            engineeringURL: try self.makeEngineeringDictionary(charIDText: mismatched)
-        )
-        let state = store.prepareState()
-
-        XCTAssertTrue(store.isSupplementalDictionaryAvailable(for: "address"))
-        XCTAssertFalse(store.isSupplementalDictionaryAvailable(for: "engineering"))
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しおいり").isSuperset(of: ["汐入", "潮", "塩"]))
-        XCTAssertFalse(self.latticeWords(store, state: state, reading: "しおから").contains("Shiokara"))
-    }
-
-    /// 辞書置き場の欠落が出所単位で無効化することを検証する
+    /// 置き場か照合表に問題がある出所のみが無効になり、他の出所の語は出続ける
     ///
-    /// 存在しない出所だけが無効になり、他の出所の語は出続ける
-    func testMissingDirectoryDisablesOnlyThatSource() throws {
+    /// 先頭の出所が利用できない場合は、旧窓口の可用性もfalseになる
+    func testUnusableSourceDisablesOnlyThatSource() throws {
         let map = try self.systemCharIDs()
         let systemURL = try self.makeSystemDictionary()
         let addressURL = try self.makeAddressDictionary()
         let engineeringURL = try self.makeEngineeringDictionary()
         let missingURL = URL(fileURLWithPath: "/nonexistent/hazkey-engineering-dictionary")
+        let unstampedURL = try self.makeEngineeringDictionary()
+        try FileManager.default.removeItem(
+            at: unstampedURL.appendingPathComponent("louds/charID.chid", isDirectory: false)
+        )
+        let mismatched = String(try self.systemCharIDText().dropLast(3))
+        let mismatchedURL = try self.makeEngineeringDictionary(charIDText: mismatched)
 
-        for (address, engineering) in [(addressURL, nil), (addressURL, missingURL)] as [(URL?, URL?)] {
-            let store = try self.makeMultiSourceStore(systemURL: systemURL, addressURL: address, engineeringURL: engineering)
+        let unusableSources: [(String, URL?)] = [
+            ("no directory URL", nil),
+            ("missing directory", missingURL),
+            ("missing charID.chid", unstampedURL),
+            ("mismatched charID.chid", mismatchedURL)
+        ]
+        for (label, unusableURL) in unusableSources {
+            let store = try self.makeMultiSourceStore(systemURL: systemURL, addressURL: addressURL, engineeringURL: unusableURL)
             let state = store.prepareState()
-            XCTAssertTrue(store.isSupplementalDictionaryAvailable(for: "address"))
-            XCTAssertFalse(store.isSupplementalDictionaryAvailable(for: "engineering"))
-            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "address", map: map), ["汐入"])
+            XCTAssertTrue(store.isSupplementalDictionaryAvailable(for: "address"), label)
+            XCTAssertFalse(store.isSupplementalDictionaryAvailable(for: "engineering"), label)
+            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "address", map: map), ["汐入"], label)
+            XCTAssertTrue(self.latticeWords(store, state: state, reading: "しおいり").isSuperset(of: ["汐入", "潮", "塩"]), label)
+            XCTAssertFalse(self.latticeWords(store, state: state, reading: "しおから").contains("Shiokara"), label)
         }
 
         let store = try self.makeMultiSourceStore(systemURL: systemURL, addressURL: missingURL, engineeringURL: engineeringURL)
@@ -641,69 +423,37 @@ final class SupplementalDictionaryTests: XCTestCase {
         XCTAssertTrue(self.latticeWords(store, state: state, reading: "しおから").isSuperset(of: ["Shiokara", "潮", "塩"]))
     }
 
-    /// 片出所の切り詰め破片が他出所に及ばないことを検証する
+    /// 一方の出所の壊れた破片が他の出所に及ばないことを検証する
     ///
-    /// 切れた破片の出所だけが空になり、他の出所の語は出続ける
-    func testTruncatedShardInOneSourceLeavesTheOtherSourceIntact() throws {
-        let map = try self.systemCharIDs()
-        let engineeringURL = try self.makeEngineeringDictionary()
-        let loudsDirectory = engineeringURL.appendingPathComponent("louds", isDirectory: true)
-        for url in try FileManager.default.contentsOfDirectory(at: loudsDirectory, includingPropertiesForKeys: nil)
-        where url.pathExtension == "loudstxt3" {
-            let original = try Data(contentsOf: url)
-            try original.prefix(original.count / 3).write(to: url)
-        }
-        let store = try self.makeMultiSourceStore(
-            systemURL: try self.makeSystemDictionary(),
-            addressURL: try self.makeAddressDictionary(),
-            engineeringURL: engineeringURL
-        )
-        let state = store.prepareState()
-
-        XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "engineering", map: map).isEmpty)
-        XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "address", map: map), ["汐入"])
-        XCTAssertTrue(self.latticeWords(store, state: state, reading: "しおいり").isSuperset(of: ["汐入", "潮", "塩"]))
-    }
-
-    /// 宣言順を変えても出所解決が変わらないことを検証する
-    ///
-    /// 出所IDと木の対応は宣言順に依存しない
-    func testDeclarationOrderDoesNotChangeTheTreeAnIDResolvesTo() throws {
+    /// 中身が壊れた破片や途中で切れた破片を持つ出所のみが空になり、他の出所と本体の語は出続ける
+    func testCorruptedShardInOneSourceLeavesTheOtherSourceIntact() throws {
         let map = try self.systemCharIDs()
         let systemURL = try self.makeSystemDictionary()
         let addressURL = try self.makeAddressDictionary()
-        let engineeringURL = try self.makeEngineeringDictionary()
-        let address = SupplementalDictionarySource(id: "address", directoryURL: addressURL)
-        let engineering = SupplementalDictionarySource(id: "engineering", directoryURL: engineeringURL)
+        let corruptions: [(String, (Data) -> Data)] = [
+            ("invalid bytes", { _ in Data([0xFF, 0xFE, 0xFD]) }),
+            ("truncated", { $0.prefix($0.count / 3) })
+        ]
 
-        for sources in [[address, engineering], [engineering, address]] {
-            let store = try DicdataStore(dictionaryURL: systemURL, supplementalDictionaries: sources)
+        for (label, corrupt) in corruptions {
+            let engineeringURL = try self.makeEngineeringDictionary()
+            let loudsDirectory = engineeringURL.appendingPathComponent("louds", isDirectory: true)
+            for url in try FileManager.default.contentsOfDirectory(at: loudsDirectory, includingPropertiesForKeys: nil)
+            where url.pathExtension == "loudstxt3" {
+                try corrupt(try Data(contentsOf: url)).write(to: url)
+            }
+            let store = try self.makeMultiSourceStore(systemURL: systemURL, addressURL: addressURL, engineeringURL: engineeringURL)
             let state = store.prepareState()
-            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "address", map: map), ["汐入"])
-            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "engineering", map: map), ["Shiokara"])
-        }
-    }
 
-    /// 旧切り替えが先頭出所を指すことを検証する
-    ///
-    /// 出所を指定しない旧窓口は宣言順の先頭だけを切り替える
-    func testLegacyToggleAddressesTheFirstDeclaredSource() throws {
-        let reversed = try DicdataStore(
-            dictionaryURL: try self.makeSystemDictionary(),
-            supplementalDictionaries: [
-                SupplementalDictionarySource(id: "engineering", directoryURL: try self.makeEngineeringDictionary()),
-                SupplementalDictionarySource(id: "address", directoryURL: try self.makeAddressDictionary())
-            ]
-        )
-        let state = reversed.prepareState()
-        state.updateSupplementalDictionaryEnabled(false)
-        XCTAssertFalse(self.latticeWords(reversed, state: state, reading: "しおから").contains("Shiokara"))
-        XCTAssertTrue(self.latticeWords(reversed, state: state, reading: "しおいり").contains("汐入"))
+            XCTAssertTrue(self.words(store, state: state, perfectMatch: "シオカラ", sourceID: "engineering", map: map).isEmpty, label)
+            XCTAssertEqual(self.words(store, state: state, perfectMatch: "シオイリ", sourceID: "address", map: map), ["汐入"], label)
+            XCTAssertTrue(self.latticeWords(store, state: state, reading: "しおいり").isSuperset(of: ["汐入", "潮", "塩"]), label)
+        }
     }
 
     /// 複数出所の不正な構成を拒むことを検証する
     ///
-    /// 空列と重複IDと不正IDを受け付けず、使える文字のIDは受け付ける
+    /// 空列と重複IDと不正IDを受け付けず、使用できる文字のIDは受け付ける
     func testMultiSourceInitRejectsInvalidConfigurations() throws {
         let url = self.dictionaryMockURL
         XCTAssertThrowsError(try DicdataStore(dictionaryURL: url, supplementalDictionaries: [])) {
@@ -727,7 +477,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         )
     }
 
-    /// 未知の出所IDを旗を作らずに拒むことを検証する
+    /// 未知の出所IDをフラグなしで拒むことを検証する
     ///
     /// 未登録IDの切り替えは失敗し、可用性も照会も空のままになる
     func testUnknownSourceIDIsRejectedWithoutCreatingAFlag() throws {
@@ -766,10 +516,12 @@ final class SupplementalDictionaryTests: XCTestCase {
         XCTAssertEqual(Set(shioiri.map { $0.lcid }), [1293, 1285])
     }
 
-    /// 出所指定の可用性と切り替えが動くことを検証する
+    /// 変換器越しの可用性と切り替えが動くことを検証する
     ///
-    /// 変換器越しに出所ごとの有無が分かり、出所指定の切り替えが反映される
-    func testConverterExposesPerSourceAvailabilityAndToggle() throws {
+    /// 出所ごとの有無が分かり、出所指定の切り替えが反映される
+    ///
+    /// 旧単一APIで構築した変換器でも補助の有無が分かる
+    func testConverterExposesSupplementalDictionaryAvailabilityAndToggle() throws {
         let converter = try KanaKanjiConverter(
             dictionaryURL: self.dictionaryMockURL,
             supplementalDictionaries: [
@@ -788,13 +540,24 @@ final class SupplementalDictionaryTests: XCTestCase {
         XCTAssertFalse(converter.setSupplementalDictionaryEnabled(false, for: "unknown"))
 
         XCTAssertThrowsError(try KanaKanjiConverter(dictionaryURL: self.dictionaryMockURL, supplementalDictionaries: []))
+
+        let single = KanaKanjiConverter(
+            dictionaryURL: self.dictionaryMockURL,
+            supplementalDictionaryURL: try self.makeAddressDictionary()
+        )
+        XCTAssertTrue(single.isSupplementalDictionaryAvailable)
+        let missing = KanaKanjiConverter(
+            dictionaryURL: self.dictionaryMockURL,
+            supplementalDictionaryURL: URL(fileURLWithPath: "/nonexistent/hazkey-address-dictionary")
+        )
+        XCTAssertFalse(missing.isSupplementalDictionaryAvailable)
     }
 
     // MARK: - トグル変更時のキャッシュ無効化
 
-    /// 検証用の変換要求を作る
+    /// 検証用の変換要求を作成する
     ///
-    /// 学習を切って辞書由来の候補だけで判定する
+    /// 学習を無効にして辞書由来の候補のみで判定する
     ///
     /// - Returns: 固定条件の変換要求
     private func conversionOptions() -> ConvertRequestOptions {
@@ -813,9 +576,11 @@ final class SupplementalDictionaryTests: XCTestCase {
         )
     }
 
-    /// 出所旗の変化時だけZenzaiの覚え書きを捨てることを検証する
+    /// 出所フラグの変化時のみZenzaiのメモ化キャッシュを捨てることを検証する
     ///
-    /// 同じ値の再設定や未知IDでは捨てず、実際に変わったときだけ辞書由来の受け皿を作り直す
+    /// 同じ値の再設定や未知IDでは捨てず、実際に変わった時のみ辞書由来の受け皿を再作成する
+    ///
+    /// 出所を指定しない旧窓口は、宣言順の先頭の出所を切り替える
     func testZenzaiMemoizationCacheIsPurgedOnlyWhenASourceFlagActuallyChanges() throws {
         let converter = try KanaKanjiConverter(
             dictionaryURL: self.dictionaryMockURL,
@@ -824,11 +589,11 @@ final class SupplementalDictionaryTests: XCTestCase {
                 SupplementalDictionarySource(id: "engineering", directoryURL: try self.makeEngineeringDictionary())
             ]
         )
-        /// 評価文の覚え書きを種まきする
+        /// 評価文のメモ化キャッシュを仕込む
         func seed() {
             converter.zenzaiMemoizationCache.cacheEvaluationPromptTokens([1, 2, 3], for: "probe")
         }
-        /// 評価文の覚え書きの有無を返す
+        /// 評価文のメモ化キャッシュの有無を返す
         func isCached() -> Bool {
             converter.zenzaiMemoizationCache.cachedEvaluationPromptTokens(for: "probe") != nil
         }
@@ -846,19 +611,20 @@ final class SupplementalDictionaryTests: XCTestCase {
         converter.setSupplementalDictionaryEnabled(false, for: "unknown")
         XCTAssertTrue(isCached())
 
-        converter.setSupplementalDictionaryEnabled(false, for: "engineering")
-        XCTAssertFalse(isCached())
-
-        seed()
+        // この時点の住所は無効で工学は有効のため、旧窓口の操作対象が先頭 (住所) かを区別できる
         converter.setSupplementalDictionaryEnabled(false)
         XCTAssertTrue(isCached(), "the legacy toggle addresses the first source, which is already off")
         converter.setSupplementalDictionaryEnabled(true)
         XCTAssertFalse(isCached())
+
+        seed()
+        converter.setSupplementalDictionaryEnabled(false, for: "engineering")
+        XCTAssertFalse(isCached())
     }
 
-    /// 切り替えがどの打ち合わせの進行中格子にも隠されないことを検証する
+    /// 切り替えがどのセッションの進行中の格子にも隠されないことを検証する
     ///
-    /// 旗が変わると全打ち合わせの格子を作り直し、切った語はどの打ち合わせにも出ない
+    /// フラグが変わると全セッションの格子を再作成し、切った語はどのセッションにも出ない
     func testToggleIsNotMaskedByTheInFlightLatticeOfAnySession() throws {
         let converter = try KanaKanjiConverter(
             dictionaryURL: self.dictionaryMockURL,
@@ -872,7 +638,7 @@ final class SupplementalDictionaryTests: XCTestCase {
         let otherSession = converter.createSession()
         var composingText = ComposingText()
         composingText.insertAtCursorPosition("ひとつや", inputStyle: .direct)
-        /// 既定と別の打ち合わせの両方で一ツ家が出るかを返す
+        /// 既定と別のセッションの両方で一ツ家が出るかを返す
         func offersHitotsuya() throws -> (default: Bool, other: Bool) {
             let inDefault = converter.requestCandidates(composingText, options: self.conversionOptions())
                 .mainResults.contains { $0.text == "一ツ家" }

@@ -7,14 +7,14 @@ import XCTest
 // 読みの途中がどのLOUDSにも無い動的ユーザ辞書の語を変換候補に出すことの回帰テストをまとめる
 // 辞書探索は短い読みから順に伸ばし、どのLOUDSでも到達できない読みの先を打ち切る
 // そのため、マトウゾウケンのように途中のマトウゾでLOUDSの経路が切れる語は、読みの全体まで届かずにラティスへ載らなかった
-// 入力途中の変換要求で増分探索が読みの全体から始まった場合だけ載るため、出たり出なかったりした
+// 入力途中の変換要求で増分探索が読みの全体から始まった場合のみ載るため、出たり出なかったりした
 /// LOUDSに経路の無い長い読みを持つ動的ユーザ辞書語の回帰テストをまとめる
 ///
 /// 入力途中の変換要求の有無やカーソル位置に関わらず、登録語をラティスへ載せる
 final class HazkeyLongUserDictionaryReadingTests: XCTestCase {
-    /// 検証用の動的ユーザ辞書を作る
+    /// 検証用の動的ユーザ辞書を作成する
     ///
-    /// マトウゾウケンは途中のマトウゾでシステム辞書の経路が切れる読みで、マトウは経路のある短い読みの対照に使う
+    /// マトウゾウケンは途中のマトウゾでシステム辞書の経路が切れる読みで、マトウは経路のある短い読みの対照に使用する
     ///
     /// - Returns: 検証語の辞書要素列
     private func userDictionary() -> [DicdataElement] {
@@ -24,9 +24,9 @@ final class HazkeyLongUserDictionaryReadingTests: XCTestCase {
         ]
     }
 
-    /// 検証用の変換要求を作る
+    /// 検証用の変換要求を作成する
     ///
-    /// 学習や誤字訂正の影響を除き、辞書だけで候補を作る
+    /// 学習や誤字訂正の影響を除き、辞書のみで候補を作成する
     ///
     /// - Returns: 固定条件の変換要求
     private func requestOptions() -> ConvertRequestOptions {
@@ -62,7 +62,7 @@ final class HazkeyLongUserDictionaryReadingTests: XCTestCase {
         }
     }
 
-    /// 動的ユーザ辞書を読み込んだ変換器を作る
+    /// 動的ユーザ辞書を読み込んだ変換器を作成する
     ///
     /// - Returns: 検証語を読み込んだ変換器
     private func makeConverter() -> KanaKanjiConverter {
@@ -99,23 +99,22 @@ final class HazkeyLongUserDictionaryReadingTests: XCTestCase {
     /// 読みの先頭からの辞書探索で長い読みの登録語が見つかることを検証する
     ///
     /// 修正前は、マトウゾで経路が切れて探索が打ち切られ、間桐臓硯が見つからなかった
-    func testLookupFromReadingStartFindsLongUserDictionaryWord() {
-        let words = self.lookupWords(hiragana: "まとうぞうけんとまとうしんじ", dictionary: self.userDictionary(), needTypoCorrection: false)
-        XCTAssertTrue(words.contains("間桐臓硯"))
-        XCTAssertTrue(words.contains("間桐"))
-    }
-
-    /// 誤り訂正の探索を併用しても長い読みの登録語が見つかることを検証する
     ///
-    /// 誤り訂正の生成器も同じ到達不能の通知で枝を刈るため、併用時も読みの全体まで届くことを確かめる
-    func testLookupWithTypoCorrectionFindsLongUserDictionaryWord() {
-        let words = self.lookupWords(hiragana: "まとうぞうけん", dictionary: self.userDictionary(), needTypoCorrection: true)
-        XCTAssertTrue(words.contains("間桐臓硯"))
+    /// 誤り訂正の探索を併用しても長い読みの登録語が見つかり、誤り訂正の生成器も同じ到達不能の通知で枝を刈るため、読みの全体まで届くことを確かめる
+    func testLookupFromReadingStartFindsLongUserDictionaryWord() {
+        let cases: [(hiragana: String, needTypoCorrection: Bool, expected: [String])] = [
+            ("まとうぞうけんとまとうしんじ", false, ["間桐臓硯", "間桐"]),
+            ("まとうぞうけん", true, ["間桐臓硯"]),
+        ]
+        for testCase in cases {
+            let words = self.lookupWords(hiragana: testCase.hiragana, dictionary: self.userDictionary(), needTypoCorrection: testCase.needTypoCorrection)
+            XCTAssertTrue(testCase.expected.allSatisfy { words.contains($0) }, "\(testCase.hiragana) \(testCase.needTypoCorrection) \(testCase.expected) \(words)")
+        }
     }
 
     /// 登録語の読みと途中で分かれる入力では探索結果が変わらないことを検証する
     ///
-    /// 登録語の読みと一致する範囲だけを到達可能として扱い、余計な語を混ぜない
+    /// 登録語の読みと一致する範囲のみを到達可能として扱い、余計な語を混ぜない
     func testDivergingReadingKeepsLookupResultUnchanged() {
         let hiragana = "まとうぞうきんをあらう"
         let withDictionary = self.lookupWords(hiragana: hiragana, dictionary: self.userDictionary(), needTypoCorrection: false)
@@ -150,7 +149,9 @@ final class HazkeyLongUserDictionaryReadingTests: XCTestCase {
 
     /// 文節境界の調整でカーソルまでを変換しても登録語が候補に出ることを検証する
     ///
-    /// hazkeyと同じくカーソルまでの読みで要求する。読みが縮むとラティスを作り直すため、修正前は読みの先頭からの探索で落ちていた
+    /// Hazkey Communityと同じくカーソルまでの読みで要求する
+    ///
+    /// 読みが縮むとラティスを再作成するため、修正前は読みの先頭からの探索で落ちていた
     func testMidCursorConversionShowsLongUserDictionaryWord() {
         let converter = self.makeConverter()
         var c = ComposingText()
