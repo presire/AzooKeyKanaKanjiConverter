@@ -251,7 +251,9 @@ struct ZenzCandidateEvaluator {
         // [Hazkey Community Patch]
         // 評価済み接頭辞の再利用、学習語の加点、ユーザ辞書の語・指定学習語の保護のいずれかが必要な場合のみ、
         // 候補のトークンの文字列の一覧を1回のみ生成して共有する
-        let needsLearnedPriorities = candidate.data.contains(where: { $0.metadata.contains(.isLearned) })
+        // 再帰型モデルは訂正履歴で学習を反映するため、学習語の加点をしない
+        let needsLearnedPriorities = !context.isRecurrent
+            && candidate.data.contains(where: { $0.metadata.contains(.isLearned) })
         let needsUserDictionaryProtection = candidate.data.contains(where: wordProtection.protects)
         var candidateTokenPieces: [[UInt8]] = if reusesAddressedPrefix || needsLearnedPriorities || needsUserDictionaryProtection {
             candidateTokens.map { context.tokenToPiece(token: $0).map { UInt8(bitPattern: $0) } }
@@ -585,6 +587,13 @@ struct ZenzCandidateEvaluator {
         // [Hazkey Community Patch]
         // 再帰型モデルは打鍵の間で変わらない接頭辞の状態を再利用する
         let stablePrefixCount = context.stablePrefixTokenCount(
+            prompt: prompt,
+            promptTokens: promptTokens,
+            memoizationCache: memoizationCache
+        )
+        // [Hazkey Community Patch]
+        // 次の打鍵に備えて、読みの末尾までの状態の先読みを予約する
+        context.reserveReadingState(
             prompt: prompt,
             promptTokens: promptTokens,
             memoizationCache: memoizationCache

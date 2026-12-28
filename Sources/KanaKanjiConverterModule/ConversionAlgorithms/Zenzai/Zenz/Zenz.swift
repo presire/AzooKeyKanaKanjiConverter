@@ -214,6 +214,20 @@ package final class Zenz {
         }
     }
 
+    /// 保存した一覧と索引から、積み直す訂正の一覧を返す
+    func pendingCorrections(in listed: ZenzCorrectionCheckpoints.Index?) -> ZenzCorrectionCheckpoints.Index? {
+        self.inferenceLock.withLock {
+            self.zenzContext?.pendingCorrections(in: listed)
+        }
+    }
+
+    /// 語の削除で残した訂正を積み直す
+    func replayCorrection(_ entry: ZenzCorrectionCheckpoints.Entry) throws -> Bool {
+        try self.inferenceLock.withLock {
+            try self.zenzContext?.replayCorrection(entry) ?? false
+        }
+    }
+
     /// 指定の場所のチェックポイントの索引を開く
     func configureCorrectionCheckpoints(directoryURL: URL, compressesStates: Bool) throws -> Bool {
         try self.inferenceLock.withLock {
@@ -293,6 +307,34 @@ package final class Zenz {
         }
     }
 
+    // [Hazkey Community Patch]
+    // Nagamochiの読みの状態の先読み (推論と同じロックで直列化する)
+
+    var hasReadingReservation: Bool {
+        self.inferenceLock.withLock {
+            self.zenzContext?.hasReadingReservation ?? false
+        }
+    }
+
+    /// 予約した先読みを実行するか破棄する
+    func prepareReadingState(isCurrent: (UInt64) -> Bool) {
+        self.inferenceLock.withLock {
+            self.zenzContext?.prepareReadingState(isCurrent: isCurrent)
+        }
+    }
+
+    func cancelReadingReservation(composition: UInt64) {
+        self.inferenceLock.withLock {
+            self.zenzContext?.cancelReadingReservation(composition: composition)
+        }
+    }
+
+    func releaseReadingStates(composition: UInt64) {
+        self.inferenceLock.withLock {
+            self.zenzContext?.releaseReadingStates(composition: composition)
+        }
+    }
+
     package func endSession() {
         // contextはモデル単位で共有される。各呼び出し時にtoken prefixを照合して
         // 不一致範囲を除去するため、Converter単位のnative context再生成は不要。
@@ -308,6 +350,7 @@ package final class Zenz {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         memoizationCache: ZenzaiMemoizationCache,
         wordProtection: Kana2Kanji.ZenzaiWordProtection = Kana2Kanji.ZenzaiWordProtection(),
+        readingComposition: UInt64? = nil,
         previousEvaluationPrompt: inout String?
     ) -> CandidateEvaluationResult {
         self.inferenceLock.withLock {
@@ -315,19 +358,23 @@ package final class Zenz {
                 return .error
             }
             for candidate in candidates {
-                return ZenzCandidateEvaluator.evaluate(
-                    context: zenzContext,
-                    input: convertTarget.toKatakana(),
-                    inputCursorPosition: convertTargetCursorPosition,
-                    candidate: candidate,
-                    requestRichCandidates: requestRichCandidates,
-                    prefixConstraint: prefixConstraint,
-                    personalizationMode: personalizationMode,
-                    versionDependentConfig: versionDependentConfig,
-                    memoizationCache: memoizationCache,
-                    wordProtection: wordProtection,
-                    previousEvaluationPrompt: &previousEvaluationPrompt
-                )
+                // [Hazkey Community Patch]
+                // 利用者の組成の評価でのみ読みの状態を使用する
+                return zenzContext.withReadingStates(composition: readingComposition) {
+                    ZenzCandidateEvaluator.evaluate(
+                        context: zenzContext,
+                        input: convertTarget.toKatakana(),
+                        inputCursorPosition: convertTargetCursorPosition,
+                        candidate: candidate,
+                        requestRichCandidates: requestRichCandidates,
+                        prefixConstraint: prefixConstraint,
+                        personalizationMode: personalizationMode,
+                        versionDependentConfig: versionDependentConfig,
+                        memoizationCache: memoizationCache,
+                        wordProtection: wordProtection,
+                        previousEvaluationPrompt: &previousEvaluationPrompt
+                    )
+                }
             }
             return .error
         }

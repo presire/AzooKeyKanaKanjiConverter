@@ -109,16 +109,20 @@ final class ZenzCorrectionCheckpoints {
         var lastAccess: UInt64
 
         var scope: UInt64? { self.key.scope }
+        // [Hazkey Community Patch]
+        /// 訂正を探すための語 (訂正の全体と、変わった語)
+        var terms: Set<ZenzaiCheckpointTerm> { Set([self.key.term] + (self.aliases ?? [])) }
     }
 
-    private struct Index: Codable {
+    struct Index: Codable {
         let entries: [Entry]
         let scopes: Data?
     }
 
     let directoryURL: URL
     private let compressesStates: Bool
-    private var indexURL: URL { self.directoryURL.appendingPathComponent("index-v1.plist") }
+    private static let indexFileName = "index-v1.plist"
+    private var indexURL: URL { self.directoryURL.appendingPathComponent(Self.indexFileName) }
     private var clock: UInt64 = 0
     private var entries: [Key: Entry] = [:]
     private(set) var terms: Set<ZenzaiCheckpointTerm> = []
@@ -129,6 +133,9 @@ final class ZenzCorrectionCheckpoints {
     private var memoryLRU: [UInt64] = []
     private var retiredFiles: [UInt64: Int] = [:]
     private var savedScopes: Data?
+    // [Hazkey Community Patch]
+    // 索引を保存した後、最新の訂正履歴を保存する前に終了した訂正 (古い順)
+    private var unsavedEntries: [Entry] = []
     private var indexChanged = false
     private var checkpointsChanged = false
 
@@ -150,6 +157,10 @@ final class ZenzCorrectionCheckpoints {
                     return $0.id > $1.id
                 }
                 for entry in recent {
+                    if entry.position > livePosition, Self.isValid(entry, livePosition: Self.maxPosition) {
+                        self.unsavedEntries.append(entry)
+                        continue
+                    }
                     guard Self.isValid(entry, livePosition: livePosition),
                           self.entries[entry.key] == nil,
                           seenIDs.insert(entry.id).inserted else {
@@ -171,7 +182,8 @@ final class ZenzCorrectionCheckpoints {
                     indexChanged = true
                     checkpointsChanged = true
                 }
-                if !self.entries.isEmpty, acceptedCount == index.entries.count,
+                self.unsavedEntries.sort { ($0.position, $0.id) < ($1.position, $1.id) }
+                if !index.entries.isEmpty, acceptedCount + self.unsavedEntries.count == index.entries.count,
                    let data = index.scopes, scopes.restore(data) {
                     self.savedScopes = data
                 }
@@ -211,6 +223,68 @@ final class ZenzCorrectionCheckpoints {
               !entry.key.reading.isEmpty, entry.key.reading.count <= Self.maxReadingLength,
               !entry.key.surface.isEmpty, entry.key.surface.count <= Self.maxReadingLength else { return false }
         return true
+    }
+
+    // [Hazkey Community Patch]
+    /// 索引を読み込む
+    ///
+    /// - Returns: 索引 (ファイルが無い場合はnil)
+    /// - Throws: 索引を読めない場合
+    static func readIndex(at url: URL) throws -> Index? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.maxIndexSize else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        return try PropertyListDecoder().decode(Index.self, from: Data(contentsOf: url))
+    }
+
+    static func encode(_ index: Index) throws -> Data {
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let encoded = try encoder.encode(index)
+        guard encoded.count <= Self.maxIndexSize else { throw CocoaError(.fileWriteUnknown) }
+        return encoded
+    }
+
+    // [Hazkey Community Patch]
+    /// 公開済みの索引と積み直しの残りから、指定した語を含む訂正を除く
+    ///
+    /// - Parameters:
+    ///   - terms: 除く語
+    ///   - directoryURL: 索引の場所
+    ///   - pendingURL: 積み直しの残りの一覧
+    /// - Returns: 残す訂正の一覧 (古い順。残らない場合はnil) と、残す訂正に含まれない語。除く訂正が無い場合はnil
+    /// - Throws: 索引か一覧を読めない場合
+    static func removing(
+        _ terms: Set<ZenzaiCheckpointTerm>, directoryURL: URL, pendingURL: URL
+    ) throws -> (remaining: Data?, forgottenTerms: Set<ZenzaiCheckpointTerm>)? {
+        let index = try self.readIndex(at: directoryURL.appendingPathComponent(self.indexFileName))
+        let pending = try self.readIndex(at: pendingURL)
+        var entries = (index?.entries ?? []).filter { self.isValid($0, livePosition: self.maxPosition) }
+            .sorted { ($0.position, $0.id) < ($1.position, $1.id) }
+        let keys = Set(entries.map(\.key))
+        entries += (pending?.entries ?? []).filter { !keys.contains($0.key) }
+        let kept = entries.filter { $0.terms.isDisjoint(with: terms) }
+        guard kept.count < entries.count else { return nil }
+        let removedTerms = Set(entries.filter { !$0.terms.isDisjoint(with: terms) }.flatMap(\.terms))
+        let remaining = kept.isEmpty ? nil : try self.encode(.init(entries: kept, scopes: index?.scopes ?? pending?.scopes))
+        return (remaining, removedTerms.subtracting(kept.flatMap(\.terms)).union(terms))
+    }
+
+    // [Hazkey Community Patch]
+    /// 積み直す訂正の一覧へ、最新の訂正履歴に無い訂正を加え、索引にある訂正を除く
+    ///
+    /// - Returns: 積み直す訂正の一覧 (古い順。一覧も、加える訂正も無い場合はnil)
+    func pendingCorrections(in listed: Index?) -> Index? {
+        guard listed != nil || !self.unsavedEntries.isEmpty else { return nil }
+        let keys = Set(self.unsavedEntries.map(\.key))
+        let entries = self.unsavedEntries + (listed?.entries ?? []).filter { !keys.contains($0.key) }
+        return Index(entries: entries.filter { !self.contains($0.key) }, scopes: self.savedScopes ?? listed?.scopes)
+    }
+
+    /// 指定した訂正が索引にあるかどうか
+    func contains(_ key: Key) -> Bool {
+        self.entries[key] != nil
     }
 
     private func createDirectory() throws {
@@ -421,6 +495,12 @@ final class ZenzCorrectionCheckpoints {
                 ? Self.digest(Data((context.left + "\u{0}" + context.right).utf8)).base64EncodedString() : nil,
             reading: Self.normalizedReading(reading), surface: surface
         )
+        try self.store(key, state: state, position: position, bigrams: Self.bigrams(context), aliases: aliases)
+    }
+
+    // [Hazkey Community Patch]
+    /// 検索キーと文脈を指定して、訂正の時点の状態を書き込む
+    func store(_ key: Key, state: Data, position: Int, bigrams: Set<UInt64>, aliases: [ZenzaiCheckpointTerm]) throws {
         guard !key.reading.isEmpty, key.reading.count <= Self.maxReadingLength,
               !key.surface.isEmpty, key.surface.count <= Self.maxReadingLength,
               key.scope.map({ $0 < UInt64.max / 2 }) ?? true,
@@ -469,7 +549,7 @@ final class ZenzCorrectionCheckpoints {
         let distinctAliases = Set(aliases.filter { $0 != key.term && Self.validAlias($0) })
             .sorted { ($0.reading, $0.surface) < ($1.reading, $1.surface) }
         self.insert(.init(key: key, id: id, position: position, size: payload.count,
-                          digest: Self.digest(payload), bigrams: Self.bigrams(context),
+                          digest: Self.digest(payload), bigrams: bigrams,
                           aliases: distinctAliases.isEmpty ? nil : distinctAliases, lastAccess: id))
         self.remember(payload, for: id)
         self.indexChanged = true
@@ -480,11 +560,7 @@ final class ZenzCorrectionCheckpoints {
         guard self.indexChanged || (includeNewScopes && scopes.isDirty && !self.entries.isEmpty) else { return }
         let saveScopes = self.checkpointsChanged || includeNewScopes
         let scopeData = self.entries.isEmpty ? nil : (saveScopes ? scopes.snapshot() : self.savedScopes)
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .binary
-        let orderedEntries = self.entries.values.sorted { $0.id < $1.id }
-        let encoded = try encoder.encode(Index(entries: orderedEntries, scopes: scopeData))
-        guard encoded.count <= Self.maxIndexSize else { throw CocoaError(.fileWriteUnknown) }
+        let encoded = try Self.encode(Index(entries: self.entries.values.sorted { $0.id < $1.id }, scopes: scopeData))
         try self.createDirectory()
         try NagamochiHistoryDisk.writeAtomically(encoded, to: self.indexURL)
         self.savedScopes = scopeData

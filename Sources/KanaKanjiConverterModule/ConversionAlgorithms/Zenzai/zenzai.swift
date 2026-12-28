@@ -498,7 +498,8 @@ extension Kana2Kanji {
         dicdataStoreState: DicdataStoreState,
         wordProtection: ZenzaiWordProtection = ZenzaiWordProtection(),
         checkpointID: ZenzEvaluationHistoryKey = .none,
-        preferredLearnedTerms: Set<ZenzaiCheckpointTerm> = []
+        preferredLearnedTerms: Set<ZenzaiCheckpointTerm> = [],
+        readingComposition: UInt64? = nil
     ) -> (result: LatticeNode, lattice: Lattice, cache: ZenzaiCache) {
         // [Hazkey Community Patch]
         // 任意のCPU遅延期限 (HAZKEY_ZENZAI_DEADLINE_MS) の監視窓を開く
@@ -815,6 +816,7 @@ extension Kana2Kanji {
                     versionDependentConfig: versionDependentConfig,
                     memoizationCache: zenzaiMemoizationCache,
                     wordProtection: wordProtection,
+                    readingComposition: readingComposition,
                     previousEvaluationPrompt: &previousEvaluationPrompt
                 )
                 inferenceLimit -= 1

@@ -109,4 +109,9 @@ package func llama_token_to_piece(_: llama_vocab, _: llama_token, _: UnsafeMutab
 
 package func llama_decode(_: llama_context, _: llama_batch) -> Int { unimplemented() }
 package func llama_get_logits(_: llama_context) -> UnsafeMutablePointer<Float>? { unimplemented() }
+/// 実行中の計算の完了を待つ (実llama.cppの同名関数に対応するモック)
+///
+/// - Note: [Hazkey Community Patch]
+///   Nagamochiの読みの状態の先読み
+package func llama_synchronize(_: llama_context) {}
 #endif

@@ -186,6 +186,20 @@ enum ZenzPromptBuilder {
         return String(prompt[..<range.upperBound])
     }
 
+    /// 評価用プロンプトのうち読みの末尾までを返す
+    ///
+    /// - Parameter prompt: 評価用プロンプト
+    /// - Returns: 最後の出力タグU+EE01より前の文字列 (出力タグが無い時はnil)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    static func recurrentReadingPrefix(of prompt: String) -> String? {
+        guard let range = prompt.range(of: outputTag, options: .backwards) else {
+            return nil
+        }
+        return String(prompt[..<range.lowerBound])
+    }
+
     static func shouldInsertAlignmentSeparator(input: String, cursorPosition: Int?) -> Bool {
         guard let cursorPosition else {
             return false

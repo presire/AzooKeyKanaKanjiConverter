@@ -19,6 +19,9 @@ struct NagamochiHistoryDisk {
     static let erasePendingMarkerName = ".nagamochi-history-erase-pending"
     static let lockFileName = ".nagamochi-history.lock"
     static let deletingPrefix = ".nagamochi-deleting-"
+    static let replacementPrefix = ".nagamochi-replacement-"
+    private static let learnedCorrectionDirectoryName = "learned-corrections"
+    static let pendingFileName = "pending-v1.plist"
 
     enum HistoryError: Error, LocalizedError {
         case erasePending
@@ -75,8 +78,11 @@ struct NagamochiHistoryDisk {
     // [Hazkey Community Patch]
     // 訂正語の辞書の保存先をモデルとバックエンドの履歴と同じ場所に置く
     var learnedCorrectionDirectory: URL {
-        self.directory.appendingPathComponent("learned-corrections", isDirectory: true)
+        self.directory.appendingPathComponent(Self.learnedCorrectionDirectoryName, isDirectory: true)
     }
+    // [Hazkey Community Patch]
+    // 語の削除の後で積み直す訂正の一覧
+    private var pendingFile: URL { self.directory.appendingPathComponent(Self.pendingFileName) }
 
     func restore() -> Restored {
         if Self.exists(self.markerURL) { return .none }
@@ -128,6 +134,90 @@ struct NagamochiHistoryDisk {
     }
 
     // [Hazkey Community Patch]
+    /// 積み直す訂正の一覧を読み込む (読めない一覧は消す)
+    func loadPendingCorrections() throws -> ZenzCorrectionCheckpoints.Index? {
+        do {
+            return try ZenzCorrectionCheckpoints.readIndex(at: self.pendingFile)
+        } catch {
+            try self.removePendingCorrections()
+            throw error
+        }
+    }
+
+    func savePendingCorrections(_ index: ZenzCorrectionCheckpoints.Index) throws {
+        try Self.writeAtomically(ZenzCorrectionCheckpoints.encode(index), to: self.pendingFile)
+    }
+
+    func removePendingCorrections() throws {
+        try Self.removeItem(at: self.pendingFile)
+    }
+
+    // [Hazkey Community Patch]
+    /// 全モデルの履歴から、指定した語を含む訂正を除く
+    ///
+    /// 訂正の状態は積み重ねで1語のみを除けないため、残りの訂正の一覧のみを置いたディレクトリへ入れ替え、次に開いた時に積み直す
+    ///
+    /// - Parameters:
+    ///   - terms: 除く語
+    ///   - root: 学習の保存先
+    ///   - forgetLearnedTerms: 訂正語の辞書から語を消す処理
+    /// - Returns: 訂正を除いた履歴のディレクトリ
+    /// - Throws: 履歴を読めない場合か、入れ替えに失敗した場合
+    static func forget(
+        _ terms: Set<ZenzaiCheckpointTerm>, root: URL,
+        forgetLearnedTerms: (_ terms: Set<ZenzaiCheckpointTerm>, _ directory: URL) throws -> Void
+    ) throws -> Set<URL> {
+        let top = root.appendingPathComponent(self.rootDirectoryName, isDirectory: true)
+        guard self.exists(top) else { return [] }
+        return try self.withRootLock(root: root, createRoot: false) {
+            if self.exists(root.appendingPathComponent(self.erasePendingMarkerName)) { throw HistoryError.erasePending }
+            var changed: Set<URL> = []
+            for directory in try self.subdirectories(of: top).flatMap(self.subdirectories(of:)) {
+                let learned = directory.appendingPathComponent(self.learnedCorrectionDirectoryName, isDirectory: true)
+                guard let result = try ZenzCorrectionCheckpoints.removing(
+                    terms, directoryURL: directory.appendingPathComponent("checkpoints", isDirectory: true),
+                    pendingURL: directory.appendingPathComponent(self.pendingFileName)
+                ) else {
+                    if self.exists(learned) { try forgetLearnedTerms(terms, learned) }
+                    continue
+                }
+                let replacement = directory.deletingLastPathComponent()
+                    .appendingPathComponent(self.replacementPrefix + directory.lastPathComponent, isDirectory: true)
+                let trash = self.trashURL(for: directory)
+                do {
+                    try self.removeItem(at: replacement)
+                    try self.createPrivateDirectory(replacement)
+                    if self.exists(learned) {
+                        let copy = replacement.appendingPathComponent(self.learnedCorrectionDirectoryName, isDirectory: true)
+                        try FileManager.default.copyItem(at: learned, to: copy)
+                        try forgetLearnedTerms(result.forgottenTerms, copy)
+                    }
+                    if let remaining = result.remaining {
+                        try self.writeAtomically(remaining, to: replacement.appendingPathComponent(self.pendingFileName))
+                    }
+                    // この間に終了した場合は、cleanUpLeftoversが入れ替えを終える
+                    try self.defaultRename(from: directory, to: trash)
+                    try self.defaultRename(from: replacement, to: directory)
+                } catch {
+                    try? self.removeItem(at: replacement)
+                    throw error
+                }
+                try self.removeItem(at: trash)
+                changed.insert(directory)
+            }
+            return changed
+        }
+    }
+
+    private static func subdirectories(of directory: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).compactMap {
+            guard ![self.deletingPrefix, self.replacementPrefix].contains(where: $0.lastPathComponent.hasPrefix),
+                  self.isRealDirectory($0) else { return nil }
+            return directory.appendingPathComponent($0.lastPathComponent, isDirectory: true)
+        }
+    }
+
+    // [Hazkey Community Patch]
     // 全モデルの履歴と旧形式を rename してから消し、失敗時は消去待ちの印を残す
     static func erase(root: URL) throws {
         try self.erase(root: root, rename: { try self.defaultRename(from: $0, to: $1) })
@@ -144,7 +234,7 @@ struct NagamochiHistoryDisk {
     }
 
     // [Hazkey Community Patch]
-    // 起動時に残った消去の残骸と旧形式を消し、消去待ちの印があれば消去をやり直す
+    // 起動時に残った消去の残骸と旧形式を消し、中断した入れ替えを終え、消去待ちの印があれば消去をやり直す
     static func cleanUpLeftovers(root: URL) throws {
         guard root.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
         guard self.exists(root) else { return }
@@ -172,6 +262,16 @@ struct NagamochiHistoryDisk {
                   let models = try? manager.contentsOfDirectory(at: top, includingPropertiesForKeys: nil) else { return }
             for model in models where self.isRealDirectory(model) {
                 guard let entries = try? manager.contentsOfDirectory(at: model, includingPropertiesForKeys: nil) else { continue }
+                for entry in entries where entry.lastPathComponent.hasPrefix(self.replacementPrefix) {
+                    let directory = model.appendingPathComponent(
+                        String(entry.lastPathComponent.dropFirst(self.replacementPrefix.count)), isDirectory: true)
+                    if self.exists(directory) {
+                        // 元の履歴を退避する前に中断したため、作りかけの可能性がある
+                        try self.removeItem(at: entry)
+                    } else {
+                        try self.defaultRename(from: entry, to: directory)
+                    }
+                }
                 for entry in entries where entry.lastPathComponent.hasPrefix(self.deletingPrefix) {
                     try self.removeItem(at: entry)
                 }

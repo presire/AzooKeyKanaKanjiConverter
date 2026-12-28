@@ -57,6 +57,11 @@ public final class KanaKanjiConverter {
         var zenzaiPreferredLearnedTerms: Set<ZenzaiCheckpointTerm> = []
         /// 下書きに使用した訂正語の辞書の番号 (優先する学習語がある場合のみ意味を持つ)
         var zenzaiDraftDictionarySerial: UInt64?
+        /// 組成ごとの通し番号 (一時セッションではnil)
+        ///
+        /// - Note: [Hazkey Community Patch]
+        ///   Nagamochiの読みの状態の先読み
+        var readingComposition: UInt64? = ZenzHistorySerial.next()
         var zenzaiTypoCache: ZenzaiTypoGenerationCache = .init()
         var ngramCache: NGramCache = .init()
         var predictiveInputCache: PredictiveInputCacheEntry?
@@ -153,6 +158,8 @@ public final class KanaKanjiConverter {
         var disk: NagamochiHistoryDisk
         var model: Zenz
         var hasUnsavedRecords = false
+        /// 語の削除の後で積み直す訂正 (古い順)
+        var pendingCorrections: [ZenzCorrectionCheckpoints.Entry] = []
     }
     private var nagamochiHistory: NagamochiHistory?
     /// 最後に開いた訂正履歴 (保存先かモデルが変わったら履歴の期を進める)
@@ -209,6 +216,7 @@ public final class KanaKanjiConverter {
 
     /// 作成済みの変換セッションを破棄します。
     public func removeSession(_ sessionID: ConversionSessionID) {
+        self.releaseReadingStates(of: sessionID)
         guard sessionID != Self.defaultSessionID else {
             self.sessions[sessionID] = .init()
             return
@@ -242,6 +250,9 @@ public final class KanaKanjiConverter {
     private func withScratchSession<T>(_ body: () -> T) -> T {
         let scratchID = ConversionSessionID(rawValue: "scratch-\(UUID().uuidString)")
         self.sessions[scratchID] = self.currentSessionState
+        // [Hazkey Community Patch]
+        // 予測候補用の変換では読みの状態を先読みしない
+        self.sessions[scratchID]?.readingComposition = nil
         let previousSessionID = self.activeSessionID
         let savedPersonalization = self.zenzaiPersonalization
         self.activeSessionID = scratchID
@@ -256,8 +267,50 @@ public final class KanaKanjiConverter {
     /// リセットする関数
     public func stopComposition() {
         self.zenz?.endSession()
+        self.releaseReadingStates(of: self.activeSessionID)
         self.zenzaiPersonalization = nil
         self.sessions[self.activeSessionID] = .init()
+    }
+
+    // [Hazkey Community Patch]
+    /// 組成が終わるセッションの読みの状態と予約を捨てる
+    private func releaseReadingStates(of sessionID: ConversionSessionID) {
+        if let composition = self.sessions[sessionID]?.readingComposition {
+            self.zenz?.releaseReadingStates(composition: composition)
+        }
+    }
+
+    /// 次の打鍵に備えた読みの状態の先読みが予約されているかどうか
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    public var hasReadingReservation: Bool {
+        self.zenz?.hasReadingReservation ?? false
+    }
+
+    /// 処理待ちの要求が無い時に、予約した先読みを実行するか破棄する
+    ///
+    /// 呼び出した後に予約は残らない
+    ///
+    /// - Parameter allowsInference: falseの場合は推論せずに破棄する
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    public func prepareReadingState(allowsInference: Bool = true) {
+        self.zenz?.prepareReadingState { composition in
+            allowsInference && self.sessions.values.contains { $0.readingComposition == composition }
+        }
+    }
+
+    /// 現在のセッションの先読みの予約のみを取り消す
+    ///
+    /// 確定取消に備えてセッションを残したまま組成を終える場合に使用する
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    public func cancelReadingReservation() {
+        if let composition = self.currentSessionState.readingComposition {
+            self.zenz?.cancelReadingReservation(composition: composition)
+        }
     }
 
     /// Zenzaiの純粋なメモ化結果を明示的に破棄します。
@@ -451,6 +504,82 @@ public final class KanaKanjiConverter {
     }
 
     // [Hazkey Community Patch]
+    /// 指定した語を含む訂正のみを、学習の保存先にある全モデルの訂正履歴から消す
+    ///
+    /// 残りの訂正は、次に履歴を開いた後にrebuildNagamochiHistoryStepで積み直す
+    ///
+    /// 指定した語を含む訂正のみを消せない場合は、語を残さないために全て消す
+    ///
+    /// - Parameters:
+    ///   - terms: 消す語 (訂正の全体と、訂正で変わった語のどちらかに一致するものを消す)
+    ///   - directory: 学習の保存先
+    /// - Throws: 全ての消去にも失敗した場合 (消去をやり直すまでこの保存先を使用しない)
+    public func forgetNagamochiCorrections(_ terms: [ZenzaiCheckpointTerm], directory: URL) throws {
+        let root = NagamochiHistoryTarget.normalized(directory)
+        // 消す前に確定した内容を後から記録させない
+        self.zenzaiCorrectionHistoryGeneration &+= 1
+        do {
+            if self.blockedNagamochiDirectories.contains(root) { throw NagamochiHistoryDisk.HistoryError.erasePending }
+            let isOpen = self.nagamochiHistory?.target.directory == root
+            if isOpen { try self.saveNagamochiHistory() }
+            var forgetsLearnedTerm = false
+            let changed = try NagamochiHistoryDisk.forget(Set(terms), root: root) { terms, directory in
+                if try self.forgetLearnedCorrections(terms, directory: directory) { forgetsLearnedTerm = true }
+            }
+            if isOpen, forgetsLearnedTerm || !changed.isEmpty { self.discardNagamochiHistory() }
+        } catch {
+            NSLog("Could not remove the corrections from the Nagamochi history; erasing all of it: %@", error.localizedDescription)
+            try self.forgetNagamochiHistory(directory: root)
+        }
+    }
+
+    /// 訂正語の辞書から、指定した語を消す
+    ///
+    /// - Returns: 消した語がある場合はtrue
+    private func forgetLearnedCorrections(_ terms: Set<ZenzaiCheckpointTerm>, directory: URL) throws -> Bool {
+        let state = self.converter.dicdataStore.prepareState()
+        state.updateLearningConfig(.init(learningType: .inputAndOutput, maxMemoryCount: 65536, memoryURL: directory))
+        let keys = try state.persistedLearningMemoryKeys(exactReadings: Array(Set(terms.map(\.reading)))).filter {
+            terms.contains(.init(reading: $0.reading, surface: $0.word))
+        }
+        for key in keys {
+            try state.forgetLearningMemory(exactly: .init(reading: key.reading, word: key.word, lcid: key.lcid, rcid: key.rcid))
+        }
+        return !keys.isEmpty
+    }
+
+    // [Hazkey Community Patch]
+    /// 積み直す訂正が残っているかどうか
+    public var needsNagamochiHistoryRebuild: Bool {
+        self.nagamochiHistory?.pendingCorrections.isEmpty == false
+    }
+
+    // [Hazkey Community Patch]
+    /// 残りの訂正を1件のみ積み直し、最後の1件の後で保存する
+    ///
+    /// 推論か書き込みに失敗した場合は中断し、次に履歴を開いた時にやり直す
+    ///
+    /// - Parameter allowsInference: falseの場合は推論せずに中断する
+    public func rebuildNagamochiHistoryStep(allowsInference: Bool = true) {
+        guard let history = self.nagamochiHistory, let entry = history.pendingCorrections.first else { return }
+        do {
+            guard allowsInference else { throw CancellationError() }
+            let replayed = try history.model.replayCorrection(entry)
+            if self.recoverLostNagamochiHistory() || !replayed { throw CocoaError(.coderInvalidValue) }
+            self.nagamochiHistory?.hasUnsavedRecords = true
+            self.nagamochiHistory?.pendingCorrections.removeFirst()
+            guard history.pendingCorrections.count == 1 else { return }
+            try self.saveNagamochiHistory()
+            try history.disk.removePendingCorrections()
+        } catch {
+            self.nagamochiHistory?.pendingCorrections = []
+            if !(error is CancellationError) {
+                NSLog("Could not rebuild the Nagamochi correction history: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    // [Hazkey Community Patch]
     /// 旧形式の訂正履歴と、中断した消去の残りを消す
     ///
     /// - Parameter directory: 学習の保存先
@@ -499,8 +628,8 @@ public final class KanaKanjiConverter {
                 self.zenzaiCorrectionHistoryGeneration &+= 1
             }
             self.lastNagamochiTarget = target
-            try self.loadNagamochiHistory(disk, into: model)
-            self.nagamochiHistory = NagamochiHistory(target: target, disk: disk, model: model)
+            let pending = try self.loadNagamochiHistory(disk, into: model)
+            self.nagamochiHistory = NagamochiHistory(target: target, disk: disk, model: model, pendingCorrections: pending)
         } catch {
             self.failedNagamochiTargets.append(target)
             model.discardCorrectionHistory()
@@ -512,7 +641,11 @@ public final class KanaKanjiConverter {
 
     // [Hazkey Community Patch]
     /// 保存した状態とチェックポイントの索引を読み込み、モデルの訂正履歴を置き換える
-    private func loadNagamochiHistory(_ disk: NagamochiHistoryDisk, into model: Zenz) throws {
+    ///
+    /// - Returns: 積み直す訂正 (語の削除で残したものと、保存の途中で終了したもの)
+    private func loadNagamochiHistory(
+        _ disk: NagamochiHistoryDisk, into model: Zenz
+    ) throws -> [ZenzCorrectionCheckpoints.Entry] {
         // 共有のモデルに残った別の保存先の履歴を使用しない
         model.discardCorrectionHistory()
         let restored = switch disk.restore() {
@@ -528,6 +661,20 @@ public final class KanaKanjiConverter {
         }
         if try !model.configureCorrectionCheckpoints(directoryURL: disk.checkpointDirectory, compressesStates: true) {
             NSLog("Could not configure the Nagamochi correction checkpoints")
+            return []
+        }
+        do {
+            guard let pending = model.pendingCorrections(in: try disk.loadPendingCorrections()) else { return [] }
+            if pending.entries.isEmpty {
+                try disk.removePendingCorrections()
+            } else {
+                // 索引から除かれた訂正を、積み直しが終わるまで失わない
+                try disk.savePendingCorrections(pending)
+            }
+            return pending.entries
+        } catch {
+            NSLog("Could not load the Nagamochi corrections to rebuild: %@", error.localizedDescription)
+            return []
         }
     }
 
@@ -539,7 +686,7 @@ public final class KanaKanjiConverter {
     private func recoverLostNagamochiHistory() -> Bool {
         guard let history = self.nagamochiHistory, history.model.consumeLostCorrectionHistory() else { return false }
         do {
-            try self.loadNagamochiHistory(history.disk, into: history.model)
+            self.nagamochiHistory?.pendingCorrections = try self.loadNagamochiHistory(history.disk, into: history.model)
             self.nagamochiHistory?.hasUnsavedRecords = false
         } catch {
             NSLog("Could not reload the Nagamochi correction history: %@", error.localizedDescription)
@@ -551,19 +698,18 @@ public final class KanaKanjiConverter {
     }
 
     // [Hazkey Community Patch]
-    /// 状態、チェックポイントの索引、訂正語の辞書の順に保存し、失敗した時点で残りを書かない
+    /// チェックポイントの索引、状態、訂正語の辞書の順に保存し、失敗した時点で残りを書かない
+    ///
+    /// 索引を保存した後に終了した場合は、状態に無い訂正を次に開いた時に索引から積み直す
     ///
     /// 失敗した場合も記録した訂正はメモリに残して変換に使用し、次の保存でやり直す
     private func saveNagamochiHistory() throws {
         self.recoverLostNagamochiHistory()
         guard let history = self.nagamochiHistory else { return }
-        if history.hasUnsavedRecords {
-            guard let snapshot = history.model.snapshotCorrectionHistory() else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            try history.disk.save(snapshot)
-        }
+        let snapshot = history.hasUnsavedRecords ? history.model.snapshotCorrectionHistory() : nil
+        guard snapshot != nil || !history.hasUnsavedRecords else { throw CocoaError(.fileWriteUnknown) }
         try history.model.flushCorrectionCheckpoints(includeNewScopes: true)
+        if let snapshot { try history.disk.save(snapshot) }
         try self.learnedCorrectionDictionary?.state.saveMemory()
         self.nagamochiHistory?.hasUnsavedRecords = false
     }
@@ -2297,7 +2443,8 @@ public final class KanaKanjiConverter {
                 dicdataStoreState: draftState,
                 wordProtection: Kana2Kanji.ZenzaiWordProtection(learnedWords: zenzaiMode.protectedLearnedWords),
                 checkpointID: history.checkpointID,
-                preferredLearnedTerms: history.preferredLearnedTerms
+                preferredLearnedTerms: history.preferredLearnedTerms,
+                readingComposition: session.readingComposition
             )
             self.updateCurrentSessionState {
                 // [Hazkey Community Patch]

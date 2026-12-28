@@ -132,6 +132,10 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var richFullyReusedCount = 0
     /// 候補一覧用の評価の推論時間の合計
     public var richInferenceNanoseconds: UInt64 = 0
+    /// 読みの状態を先読みした回数
+    public var readingStatePreparedCount = 0
+    /// 先読みした読みの状態を使用した推論の回数
+    public var readingStateHitCount = 0
     /// llama_hz_perf_consumeがtrueを返した回の値の積算
     public var llamaPerf = ZenzLlamaPerf()
     /// 計測有効時にllama_hz_perf_set_enabledかllama_hz_perf_consumeがfalseを返した回数
@@ -1390,12 +1394,28 @@ final class ZenzContext {
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
     static let minimumStablePrefixTokens = 16
+    /// 先読みの枠を除いた、再帰型モデルのシーケンスの数
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    private static let recurrentBaseSequenceCount = 6
+    /// 読みの末尾まで読ませた状態と先読みの予約 (再帰型モデルのみ)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    private var readingStates: ZenzReadingStates
+    /// 評価中の組成の通し番号 (nilの間は読みの状態の使用も予約もしない)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    private var readingComposition: UInt64?
 
     /// 共有モデルと構築済みコンテキストからZenzContextを作成する
     ///
     /// - Parameters:
     ///   - sharedModel: 共有GGUFモデル
     ///   - context: llama.cppコンテキスト
+    ///   - readingSequenceCount: 読みの状態の先読みに使用するシーケンスの数
     ///   - deviceConfig: このコンテキストのデバイス構成
     ///   - cpuThreadPool: 借りている共有CPUスレッドプール
     ///   - cpuThreadPoolThreadCount: 借りている共有CPUスレッドプールのスレッド数
@@ -1404,6 +1424,7 @@ final class ZenzContext {
     private init(
         sharedModel: SharedZenzModel,
         context: OpaquePointer,
+        readingSequenceCount: Int,
         deviceConfig: ZenzaiDeviceConfig,
         cpuThreadPool: OpaquePointer?,
         cpuThreadPoolThreadCount: Int32?
@@ -1413,6 +1434,7 @@ final class ZenzContext {
         self.batch = llama_batch_init(512, 0, 1)
         self.richLogitsRows = RichLogitsRowStore(rowWidth: Int(llama_vocab_n_tokens(sharedModel.vocab)))
         self.currentDeviceConfig = deviceConfig
+        self.readingStates = Self.makeReadingStates(sequenceCount: readingSequenceCount)
         self.cpuThreadPool = cpuThreadPool
         self.cpuThreadPoolThreadCount = cpuThreadPoolThreadCount
     }
@@ -1501,15 +1523,18 @@ final class ZenzContext {
     ///
     /// GPUで推論する場合は、CPUのスレッド数を1にする
     ///
-    /// 再帰型モデルはフラッシュアテンションを使用せず、5本のシーケンスを確保する
+    /// 再帰型モデルはフラッシュアテンションを使用せず、6本と先読みの分のシーケンスを確保する
     ///
     /// - Parameters:
     ///   - deviceConfig: このコンテキストのデバイス構成
     ///   - recurrent: 再帰型モデル (Nagamochi) のコンテキストかどうか
+    ///   - readingSequenceCount: 読みの状態の先読みに使用するシーケンスの数 (再帰型モデルのみ)
     /// - Returns: コンテキスト設定
     ///
     /// - Note: [Hazkey Community Patch]
-    private static func ctx_params(deviceConfig: ZenzaiDeviceConfig, recurrent: Bool = false) -> llama_context_params {
+    private static func ctx_params(
+        deviceConfig: ZenzaiDeviceConfig, recurrent: Bool = false, readingSequenceCount: Int = 0
+    ) -> llama_context_params {
         var n_threads = self.inferenceThreadCount
         #if Zenzai
         // [Hazkey Community Patch]
@@ -1532,9 +1557,9 @@ final class ZenzContext {
         ctx_params.offload_kqv = deviceConfig.gpuLayers > 0
         #endif
         // [Hazkey Community Patch]
-        // 再帰型モデルの設定 (評価・入力予測・固定接頭辞・訂正履歴2本・チェックポイント、n_ubatchは64のまま)
+        // 再帰型モデルの設定 (評価・入力予測・固定接頭辞・訂正履歴2本・チェックポイントと、読みの状態の先読み。n_ubatchは64のまま)
         if recurrent {
-            ctx_params.n_seq_max = 6
+            ctx_params.n_seq_max = UInt32(self.recurrentBaseSequenceCount + readingSequenceCount)
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED
         }
         // 推論時間は呼び出し側で計測する
@@ -1713,6 +1738,40 @@ final class ZenzContext {
         return result
     }
 
+    /// llama.cppのコンテキストを確保する
+    ///
+    /// 再帰型モデルで確保に失敗した場合は、先読みのシーケンスを除いて1回のみやり直す
+    ///
+    /// - Returns: コンテキストと使用した設定と、確保できた先読みのシーケンスの数 (失敗時はnil)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの読みの状態の先読み
+    private static func makeLlamaContext(
+        sharedModel: SharedZenzModel, deviceConfig: ZenzaiDeviceConfig
+    ) -> (context: OpaquePointer, params: llama_context_params, readingSequenceCount: Int)? {
+        let recurrent = sharedModel.isRecurrent
+        for readingSequenceCount in recurrent ? [ZenzReadingStates.capacity, 0] : [0] {
+            var params = self.ctx_params(
+                deviceConfig: deviceConfig, recurrent: recurrent, readingSequenceCount: readingSequenceCount
+            )
+            #if ZenzaiCPU
+            // CPU専用: KV/KQV等のGPUオフロードを完全に無効化
+            params.offload_kqv = false
+            #endif
+            if let context = llama_init_from_model(sharedModel.model, params) {
+                return (context, params, readingSequenceCount)
+            }
+            if readingSequenceCount > 0 {
+                NSLog("Could not allocate the Nagamochi reading states; retrying without them")
+            }
+        }
+        return nil
+    }
+
+    private static func makeReadingStates(sequenceCount: Int) -> ZenzReadingStates {
+        .init(seqIds: (0 ..< sequenceCount).map { Int32(self.recurrentBaseSequenceCount + $0) })
+    }
+
     /// 共有モデルから新しい推論コンテキストを作成する
     ///
     /// CPU構成の場合は共有CPUスレッドプールを借りて結び付ける
@@ -1735,13 +1794,9 @@ final class ZenzContext {
             path: path,
             deviceConfig: deviceConfig
         ) { sharedModel in
-            var params = ctx_params(deviceConfig: deviceConfig, recurrent: sharedModel.isRecurrent)
-            #if ZenzaiCPU
-            // CPU専用: KV/KQV等のGPUオフロードを完全に無効化
-            params.offload_kqv = false
-            #endif
-            let context = llama_init_from_model(sharedModel.model, params)
-            guard let context else {
+            guard let (context, params, readingSequenceCount) = Self.makeLlamaContext(
+                sharedModel: sharedModel, deviceConfig: deviceConfig
+            ) else {
                 debug("Could not load context!")
                 throw ZenzError.couldNotLoadContext
             }
@@ -1763,6 +1818,7 @@ final class ZenzContext {
             return ZenzContext(
                 sharedModel: sharedModel,
                 context: context,
+                readingSequenceCount: readingSequenceCount,
                 deviceConfig: deviceConfig,
                 cpuThreadPool: cpuThreadPool,
                 cpuThreadPoolThreadCount: cpuThreadPoolThreadCount
@@ -1773,12 +1829,9 @@ final class ZenzContext {
     func resetContext() throws {
         Self.detachCPUThreadPool(self.cpuThreadPool, from: self.context)
         llama_free(self.context)
-        var params = Self.ctx_params(deviceConfig: self.currentDeviceConfig, recurrent: self.sharedModel.isRecurrent)
-        #if ZenzaiCPU
-        params.offload_kqv = false
-        #endif
-        let context = llama_init_from_model(self.sharedModel.model, params)
-        guard let context else {
+        guard let (context, params, readingSequenceCount) = Self.makeLlamaContext(
+            sharedModel: self.sharedModel, deviceConfig: self.currentDeviceConfig
+        ) else {
             debug("Could not load context!")
             throw ZenzError.couldNotLoadContext
         }
@@ -1795,8 +1848,9 @@ final class ZenzContext {
         self.prevInputBySeq = [:]
         self.richLogitsRows.release()
         // [Hazkey Community Patch]
-        // 再作成したコンテキストには訂正履歴と固定接頭辞の状態が無い
+        // 再作成したコンテキストには訂正履歴と固定接頭辞と読みの状態が無い
         self.forgetSequenceStates()
+        self.readingStates = Self.makeReadingStates(sequenceCount: readingSequenceCount)
     }
 
     /// 再帰型モデルの状態を続きから読ませられる接頭辞の長さを決める
@@ -1889,8 +1943,24 @@ final class ZenzContext {
                 return nil
             }
             // [Hazkey Community Patch]
+            // 先読みした読みの状態を複写し、その続きから読ませる
+            if isEvaluation, let composition = self.readingComposition,
+               let state = self.readingStates.longestState(
+                   prefixing: tokens, limit: logitsStart, key: .init(composition: composition, history: historyKey)
+               ) {
+                if self.copyState(from: state.seqId, length: historyLength + state.tokens.count, to: seqId) {
+                    prefixCount = state.tokens.count
+                    reusedCount = prefixCount
+                    ZenzInferencePerf.shared.count { $0.readingStateHitCount += 1 }
+                } else {
+                    debug("error: could not copy the reading state to sequence \(seqId)")
+                    self.discardReadingStates()
+                    guard self.clearSequenceOrReset(seqId) else { return nil }
+                }
+            }
+            // [Hazkey Community Patch]
             // 固定接頭辞の状態を複写し、その続きから読ませる
-            if seqId == self.evalSeqId,
+            if prefixCount == 0, seqId == self.evalSeqId,
                let count = stablePrefixCount,
                count >= Self.minimumStablePrefixTokens,
                count <= logitsStart,
@@ -1982,6 +2052,100 @@ final class ZenzContext {
     }
 
     // [Hazkey Community Patch]
+    // Nagamochiの読みの状態の先読み
+
+    /// 指定した組成の評価として処理を実行する
+    ///
+    /// - Parameter composition: 組成の通し番号 (nilの場合は読みの状態を使用しない)
+    func withReadingStates<T>(composition: UInt64?, _ body: () -> T) -> T {
+        self.readingComposition = self.isRecurrent ? composition : nil
+        defer { self.readingComposition = nil }
+        return body()
+    }
+
+    /// 読みの末尾までの状態の先読みを予約する
+    ///
+    /// 読みの末尾までのトークン列がプロンプトのトークン列の先頭と一致しない場合は予約しない
+    func reserveReadingState(prompt: String, promptTokens: [llama_token], memoizationCache: ZenzaiMemoizationCache) {
+        guard let composition = self.readingComposition,
+              let reading = ZenzPromptBuilder.recurrentReadingPrefix(of: prompt) else { return }
+        let tokens = self.encodeEvaluationPrompt(reading, memoizationCache: memoizationCache)
+        guard tokens.count < promptTokens.count, promptTokens.starts(with: tokens) else { return }
+        self.readingStates.reserve(tokens, key: .init(composition: composition, history: self.evaluationHistoryKey))
+    }
+
+    var hasReadingReservation: Bool {
+        self.readingStates.reservation != nil
+    }
+
+    /// 予約した先読みを実行するか破棄する (呼び出した後に予約は残らない)
+    ///
+    /// - Parameter isCurrent: 予約した組成が続いているかどうかの判定
+    func prepareReadingState(isCurrent: (UInt64) -> Bool) {
+        guard let reservation = self.readingStates.takeReservation() else { return }
+        let (tokens, key) = (reservation.tokens, reservation.key)
+        guard key.history == self.evaluationHistoryKey, isCurrent(key.composition) else { return }
+        let perfStart = ZenzInferencePerf.shared.now()
+        defer {
+            if perfStart != 0 {
+                ZenzInferencePerf.shared.record(ZenzInferencePerf.shared.elapsed(since: perfStart))
+                Self.consumeLlamaPerf(on: self.context)
+            }
+        }
+        let base = self.evaluationSource
+        var source = base.seqId
+        var preparedCount = 0
+        if let state = self.readingStates.longestState(prefixing: tokens, limit: tokens.count, key: key) {
+            source = state.seqId
+            preparedCount = state.tokens.count
+        } else if let stablePrefix, stablePrefix.key == key.history, tokens.starts(with: stablePrefix.tokens) {
+            source = self.stablePrefixSeqId
+            preparedCount = stablePrefix.tokens.count
+        }
+        let remaining = Array(tokens[preparedCount...])
+        guard !remaining.isEmpty, remaining.count <= ZenzReadingStates.maxPreparedTokens,
+              let seqId = self.readingStates.takeSequence() else { return }
+        let isPrepared = self.clearSequence(seqId)
+            && self.copyState(from: source, length: base.length + preparedCount, to: seqId)
+            && self.decodeSequence(remaining, position: base.length + preparedCount, seqId: seqId)
+            && self.sequencePosition(seqId) == base.length + tokens.count - 1
+        // 失敗した場合も含めて、GPUの完了待ちを次の要求へ持ち越さない
+        llama_synchronize(self.context)
+        guard isPrepared else {
+            debug("error: could not prepare the reading state")
+            self.discardReadingStates()
+            return
+        }
+        self.readingStates.insert(.init(tokens: tokens, key: key, seqId: seqId))
+        ZenzInferencePerf.shared.count {
+            $0.readingStatePreparedCount += 1
+            $0.inferenceCount += 1
+            $0.fedTokenCount += remaining.count
+            $0.reusedTokenCount += preparedCount
+        }
+    }
+
+    /// 指定した組成の先読みの予約のみを取り消す
+    func cancelReadingReservation(composition: UInt64) {
+        self.readingStates.cancelReservation(composition: composition)
+    }
+
+    /// 終了した組成の読みの状態と予約を捨てる
+    func releaseReadingStates(composition: UInt64) {
+        for seqId in self.readingStates.remove(composition: composition) {
+            _ = self.clearSequence(seqId)
+        }
+    }
+
+    /// 読みの状態と予約のみを捨てる (先読みの失敗を変換の失敗にしないため、他のシーケンスは残す)
+    private func discardReadingStates() {
+        self.readingStates.removeAll()
+        for seqId in self.readingStates.seqIds {
+            _ = self.clearSequence(seqId)
+        }
+    }
+
+    // [Hazkey Community Patch]
     // Nagamochiの訂正履歴 (上流のNeuralRuntime経路をllama.cppの直接呼び出しへ移植)
 
     /// 読み込んだモデルのファイルの同一性
@@ -2038,6 +2202,69 @@ final class ZenzContext {
         _ records: [KanaKanjiConverter.ZenzaiHistoryRecord],
         checkpointContext: KanaKanjiConverter.ZenzaiCheckpointContext?
     ) throws -> Bool {
+        guard let checkpointContext, let correctionCheckpoints = self.correctionCheckpoints else {
+            return try self.appendHistory(records, store: nil)
+        }
+        return try self.appendHistory(records) { checkpoints in
+            let documentScopes = self.documentScopes.copy()
+            let scopes = checkpointContext.inferDocumentScope
+                ? Self.indexConfirmedScopes(records, left: checkpointContext.left, into: documentScopes) : [:]
+            try correctionCheckpoints.addingAtomically {
+                for checkpoint in checkpoints {
+                    try correctionCheckpoints.store(
+                        reading: checkpoint.reading, surface: checkpoint.surface, state: checkpoint.state,
+                        position: checkpoint.position, context: checkpointContext, scope: scopes[checkpoint.index],
+                        aliases: checkpointContext.correctionTerms[checkpoint.index] ?? []
+                    )
+                }
+            }
+            self.documentScopes = documentScopes
+        }
+    }
+
+    // [Hazkey Community Patch]
+    /// 保存した一覧と索引から、積み直す訂正の一覧を返す
+    ///
+    /// 索引が空の場合は、文書の照合も一覧から復元する
+    func pendingCorrections(in listed: ZenzCorrectionCheckpoints.Index?) -> ZenzCorrectionCheckpoints.Index? {
+        guard let correctionCheckpoints = self.correctionCheckpoints,
+              let index = correctionCheckpoints.pendingCorrections(in: listed) else { return nil }
+        if correctionCheckpoints.terms.isEmpty, let scopes = index.scopes {
+            _ = self.documentScopes.restore(scopes)
+        }
+        self.documentScopes.reserveScopeIDs(through: index.entries.compactMap(\.scope).filter { $0 < UInt64.max / 2 }.max() ?? 0)
+        return index
+    }
+
+    // [Hazkey Community Patch]
+    /// 語の削除で残した訂正を最新の訂正履歴へ積み直す
+    ///
+    /// - Parameter entry: 積み直す訂正 (検索キーと文脈を引き継ぐ)
+    /// - Returns: 積み直せたか、同じ訂正が既に索引にある場合はtrue
+    /// - Throws: チェックポイントを書き込めなかった場合
+    func replayCorrection(_ entry: ZenzCorrectionCheckpoints.Entry) throws -> Bool {
+        guard let correctionCheckpoints = self.correctionCheckpoints else { return false }
+        if correctionCheckpoints.contains(entry.key) { return true }
+        return try self.appendHistory([.correction(reading: entry.key.reading, surface: entry.key.surface)]) { checkpoints in
+            guard let checkpoint = checkpoints.first else { throw CocoaError(.fileWriteUnknown) }
+            try correctionCheckpoints.store(
+                entry.key, state: checkpoint.state, position: checkpoint.position,
+                bigrams: entry.bigrams, aliases: entry.aliases ?? []
+            )
+        }
+    }
+
+    /// 訂正の時点の状態
+    private typealias CorrectionState = (index: Int, reading: String, surface: String, position: Int, state: Data)
+
+    /// 訂正を最新の訂正履歴へ追記する
+    ///
+    /// - Parameters:
+    ///   - records: 追記する記録 (確定順)
+    ///   - store: 訂正の時点の状態を索引へ記録する処理 (nilの場合は記録しない)
+    private func appendHistory(
+        _ records: [KanaKanjiConverter.ZenzaiHistoryRecord], store: (([CorrectionState]) throws -> Void)?
+    ) throws -> Bool {
         guard self.isRecurrent, !records.isEmpty else { return false }
         return try self.measureHistoryOperation {
             var tokens: [llama_token] = []
@@ -2059,8 +2286,7 @@ final class ZenzContext {
                 let recordTokens = self.encode(text, addBOS: false, addEOS: true)
                 guard recordTokens.count > 1 else { return false }
                 tokens.append(contentsOf: recordTokens)
-                if checkpointContext != nil, self.correctionCheckpoints != nil,
-                   case .correction(let reading, let surface) = record {
+                if store != nil, case .correction(let reading, let surface) = record {
                     correctionEnds[tokens.count] = (index, reading, surface)
                 }
             }
@@ -2072,7 +2298,7 @@ final class ZenzContext {
             // 成功時は交換前の最新の訂正履歴、失敗時は途中まで進んだ状態を消す
             defer { _ = self.clearSequenceOrReset(self.historyStagingSeqId) }
             guard self.copyState(from: self.historySeqId, length: baseLength, to: staging) else { return false }
-            var checkpoints: [(index: Int, reading: String, surface: String, position: Int, state: Data)] = []
+            var checkpoints: [CorrectionState] = []
             var lowerBound = 0
             for boundary in Set(correctionEnds.keys).union([tokens.count]).sorted() {
                 for start in stride(from: lowerBound, to: boundary, by: Int(self.n_len)) {
@@ -2092,21 +2318,7 @@ final class ZenzContext {
                 }
                 lowerBound = boundary
             }
-            if let checkpointContext, let correctionCheckpoints = self.correctionCheckpoints {
-                let documentScopes = self.documentScopes.copy()
-                let scopes = checkpointContext.inferDocumentScope
-                    ? Self.indexConfirmedScopes(records, left: checkpointContext.left, into: documentScopes) : [:]
-                try correctionCheckpoints.addingAtomically {
-                    for checkpoint in checkpoints {
-                        try correctionCheckpoints.store(
-                            reading: checkpoint.reading, surface: checkpoint.surface, state: checkpoint.state,
-                            position: checkpoint.position, context: checkpointContext, scope: scopes[checkpoint.index],
-                            aliases: checkpointContext.correctionTerms[checkpoint.index] ?? []
-                        )
-                    }
-                }
-                self.documentScopes = documentScopes
-            }
+            try store?(checkpoints)
             // チェックポイントを書き込めた場合にのみ最新の訂正履歴を進める
             self.historyStagingSeqId = self.historySeqId
             self.historySeqId = staging
@@ -2408,7 +2620,7 @@ final class ZenzContext {
         for seqId in [
             self.evalSeqId, self.inputPredictionSeqId, self.stablePrefixSeqId,
             self.historySeqId, self.historyStagingSeqId, self.checkpointSeqId,
-        ] {
+        ] + self.readingStates.seqIds {
             _ = Self.measureMemorySequenceOperation { llama_memory_seq_rm(memory, seqId, 0, -1) }
         }
         self.forgetSequenceStates()
@@ -2423,6 +2635,7 @@ final class ZenzContext {
     private func forgetSequenceStates() {
         self.prevInputBySeq = [:]
         self.stablePrefix = nil
+        self.readingStates.removeAll()
         if self.historyLength > 0 {
             self.lostCorrectionHistory = true
         }

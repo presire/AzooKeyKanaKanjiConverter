@@ -1,6 +1,7 @@
 import Foundation
 @testable import KanaKanjiConverterModule
 import KanaKanjiConverterModuleWithDefaultDictionary
+import SwiftUtils
 import XCTest
 
 final class NagamochiHistoryIntegrationTests: XCTestCase {
@@ -287,5 +288,165 @@ final class NagamochiHistoryIntegrationTests: XCTestCase {
         converter.releaseZenzaiResources()
         let files = try FileManager.default.subpathsOfDirectory(atPath: root.path)
         XCTAssertEqual(files.filter { $0.contains("nagamochi-history") && ($0.hasSuffix(".bin") || $0.contains("learned-corrections/")) }, [])
+    }
+
+    // [Hazkey Community Patch]
+    // 語を消すとその語を含む訂正のみが消え、積み直しを中断しても、残りのみを初めから記録した履歴と同じになることを検証する
+    func testForgettingAWordRebuildsTheOtherCorrections() throws {
+        let paths = try self.modelAndLibrary()
+        let root = try self.temporaryDirectory()
+        let expectedRoot = try self.temporaryDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: expectedRoot)
+        }
+        let kept: [(reading: String, surface: String)] = [("カタガク", "型学"), ("オウサカ", "逢坂"), ("ヤマ", "耶麻")]
+        let forgotten = ZenzaiCheckpointTerm(reading: "キカイ", surface: "奇怪")
+        func record(_ item: (reading: String, surface: String), terms: [ZenzaiCheckpointTerm] = [],
+                    in directory: URL, with converter: KanaKanjiConverter) throws {
+            let options = self.options(.inputAndOutput, mode: self.mode(paths, directory: directory), directory: directory)
+            XCTAssertTrue(try converter.recordNagamochiHistory(
+                [.correction(reading: item.reading, surface: item.surface)], options: options, correctionTerms: [0: terms]))
+        }
+        let expected = KanaKanjiConverter.withDefaultDictionary()
+        for item in kept { try record(item, in: expectedRoot, with: expected) }
+        let expectedSnapshot = try XCTUnwrap(expected.nagamochiHistorySnapshot)
+        expected.releaseZenzaiResources()
+
+        let reading = self.options(.onlyOutput, mode: self.mode(paths, directory: root), directory: root)
+        let converter = KanaKanjiConverter.withDefaultDictionary()
+        try record(kept[0], in: root, with: converter)
+        try record(("キカイナジケン", "奇怪な事件"), terms: [forgotten], in: root, with: converter)
+        try record(kept[1], in: root, with: converter)
+        try record(kept[2], in: root, with: converter)
+
+        // 含まれない語の削除では何も変えない
+        let snapshot = try XCTUnwrap(converter.nagamochiHistorySnapshot)
+        try converter.forgetNagamochiCorrections([.init(reading: "キカイ", surface: "機械")], directory: root)
+        XCTAssertEqual(converter.nagamochiHistorySnapshot, snapshot)
+        XCTAssertFalse(converter.needsNagamochiHistoryRebuild)
+
+        try converter.forgetNagamochiCorrections([forgotten], directory: root)
+        for path in try FileManager.default.subpathsOfDirectory(atPath: root.path) where !path.hasSuffix(".lock") {
+            guard let data = try? Data(contentsOf: root.appendingPathComponent(path)) else { continue }
+            for encoding in [String.Encoding.utf8, .utf16BigEndian] {
+                XCTAssertNil(data.range(of: try XCTUnwrap("奇怪".data(using: encoding))), path)
+            }
+        }
+        _ = self.top("かたがく", converter: converter, options: reading)
+        XCTAssertTrue(converter.needsNagamochiHistoryRebuild)
+        converter.rebuildNagamochiHistoryStep()
+        XCTAssertEqual(self.top("かたがく", converter: converter, options: reading), "型学")
+        XCTAssertTrue(converter.needsNagamochiHistoryRebuild)
+        converter.releaseZenzaiResources()
+
+        let fresh = KanaKanjiConverter.withDefaultDictionary()
+        defer { fresh.releaseZenzaiResources() }
+        _ = self.top("かたがく", converter: fresh, options: reading)
+        // 推論できない間は中断し、次に開いた時に残りから再開する
+        fresh.rebuildNagamochiHistoryStep(allowsInference: false)
+        XCTAssertFalse(fresh.needsNagamochiHistoryRebuild)
+        fresh.releaseZenzaiResources()
+        _ = self.top("かたがく", converter: fresh, options: reading)
+        for _ in 1..<kept.count {
+            XCTAssertTrue(fresh.needsNagamochiHistoryRebuild)
+            fresh.rebuildNagamochiHistoryStep()
+        }
+        XCTAssertFalse(fresh.needsNagamochiHistoryRebuild)
+        XCTAssertEqual(fresh.nagamochiHistorySnapshot, expectedSnapshot)
+        for item in kept {
+            _ = self.top(item.reading.toHiragana(), converter: fresh, options: reading)
+            XCTAssertEqual(fresh.lastZenzaiCheckpointLookup?.matched, true, item.reading)
+        }
+        _ = self.top("きかい", converter: fresh, options: reading)
+        XCTAssertEqual(fresh.lastZenzaiCheckpointLookup?.matched, false)
+        XCTAssertFalse(try FileManager.default.subpathsOfDirectory(atPath: root.path)
+            .contains { $0.hasSuffix(NagamochiHistoryDisk.pendingFileName) || $0.contains(NagamochiHistoryDisk.deletingPrefix) })
+    }
+
+    // [Hazkey Community Patch]
+    // 索引と状態の保存の間で終了しても、状態に無い訂正のみを積み直し、終了しなかった場合と同じ履歴になることを検証する
+    func testCorrectionsMissingFromTheStateAreRebuiltFromTheIndex() throws {
+        let paths = try self.modelAndLibrary()
+        let root = try self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let teaching = self.options(.inputAndOutput, mode: self.mode(paths, directory: root), directory: root)
+        let teacher = KanaKanjiConverter.withDefaultDictionary()
+        let first = KanaKanjiConverter.ZenzaiHistoryRecord.correction(reading: "オウサカ", surface: "逢坂")
+        XCTAssertTrue(try teacher.recordNagamochiHistory([first], options: teaching))
+        let state = root.appendingPathComponent(try XCTUnwrap(
+            FileManager.default.subpathsOfDirectory(atPath: root.path).first { $0.hasSuffix("/state.bin") }))
+        let saved = try Data(contentsOf: state)
+        // 同じ語をもう一度訂正すると、索引の位置は状態より後ろへ変わる
+        XCTAssertTrue(try teacher.recordNagamochiHistory([first], options: teaching))
+        XCTAssertTrue(try teacher.recordNagamochiCorrection(self.candidate, options: teaching))
+        let expected = try XCTUnwrap(teacher.nagamochiHistorySnapshot)
+        teacher.releaseZenzaiResources()
+        try saved.write(to: state)
+
+        // 積み直す前に索引を保存しても、残りを失わない
+        let interrupted = KanaKanjiConverter.withDefaultDictionary()
+        _ = self.top("かたがく", converter: interrupted, options: teaching)
+        XCTAssertTrue(interrupted.needsNagamochiHistoryRebuild)
+        try interrupted.flushNagamochiHistory()
+        interrupted.releaseZenzaiResources()
+
+        let converter = KanaKanjiConverter.withDefaultDictionary()
+        defer { converter.releaseZenzaiResources() }
+        _ = self.top("かたがく", converter: converter, options: teaching)
+        for _ in 0..<2 {
+            XCTAssertTrue(converter.needsNagamochiHistoryRebuild)
+            converter.rebuildNagamochiHistoryStep()
+        }
+        XCTAssertFalse(converter.needsNagamochiHistoryRebuild)
+        XCTAssertEqual(converter.nagamochiHistorySnapshot, expected)
+        XCTAssertEqual(self.top("かたがく", converter: converter, options: teaching), "型学")
+        XCTAssertEqual(converter.lastZenzaiCheckpointLookup?.matched, true)
+    }
+
+    // [Hazkey Community Patch]
+    // 積み直せない訂正がある場合は中断し、残りの一覧を消さないことを検証する
+    func testFailedRebuildKeepsTheRemainingCorrections() throws {
+        let paths = try self.modelAndLibrary()
+        let root = try self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let teaching = self.options(.inputAndOutput, mode: self.mode(paths, directory: root), directory: root)
+        let teacher = KanaKanjiConverter.withDefaultDictionary()
+        XCTAssertTrue(try teacher.recordNagamochiCorrection(self.candidate, options: teaching))
+        teacher.releaseZenzaiResources()
+        let state = root.appendingPathComponent(try XCTUnwrap(
+            FileManager.default.subpathsOfDirectory(atPath: root.path).first { $0.hasSuffix("/state.bin") }))
+        let pending = state.deletingLastPathComponent().appendingPathComponent(NagamochiHistoryDisk.pendingFileName)
+        // 改行を含む読みは積み直せない
+        let entries = ["ア\nイ", "ヤマ"].enumerated().map { offset, reading in
+            ZenzCorrectionCheckpoints.Entry(
+                key: .init(documentID: nil, scope: nil, unscopedContext: nil, reading: reading, surface: "耶麻"),
+                id: UInt64(offset + 1), position: offset + 1, size: 1, digest: Data(count: 32), bigrams: [], aliases: nil,
+                lastAccess: UInt64(offset + 1))
+        }
+        try ZenzCorrectionCheckpoints.encode(.init(entries: entries, scopes: nil)).write(to: pending)
+
+        let converter = KanaKanjiConverter.withDefaultDictionary()
+        defer { converter.releaseZenzaiResources() }
+        _ = self.top("かたがく", converter: converter, options: teaching)
+        XCTAssertTrue(converter.needsNagamochiHistoryRebuild)
+        converter.rebuildNagamochiHistoryStep()
+        XCTAssertFalse(converter.needsNagamochiHistoryRebuild)
+        try converter.flushNagamochiHistory()
+        XCTAssertEqual(try ZenzCorrectionCheckpoints.readIndex(at: pending)?.entries.map(\.key.reading), ["ア\nイ", "ヤマ"])
+    }
+
+    // [Hazkey Community Patch]
+    // 索引を読めず、語を含むかを判定できない場合は、語を残さないために全て消すことを検証する
+    func testForgettingErasesEverythingWhenTheIndexIsUnreadable() throws {
+        let root = try self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let checkpoints = root.appendingPathComponent("\(NagamochiHistoryDisk.rootDirectoryName)/model/backend/checkpoints")
+        try FileManager.default.createDirectory(at: checkpoints, withIntermediateDirectories: true)
+        try Data("not a plist".utf8).write(to: checkpoints.appendingPathComponent("index-v1.plist"))
+        let converter = KanaKanjiConverter.withDefaultDictionary()
+        try converter.forgetNagamochiCorrections([.init(reading: "キカイ", surface: "奇怪")], directory: root)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent(NagamochiHistoryDisk.rootDirectoryName).path))
     }
 }

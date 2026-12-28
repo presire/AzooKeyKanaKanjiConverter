@@ -383,6 +383,67 @@ final class NagamochiHistoryStorageTests: XCTestCase {
         XCTAssertTrue(self.binFiles(in: directory).isEmpty)
     }
 
+    /// 語を含む訂正があるモデルの履歴のみを、残りの訂正の一覧へ入れ替える
+    func testForgetReplacesOnlyHistoriesContainingTheWord() throws {
+        let root = try makeRoot()
+        let context = KanaKanjiConverter.ZenzaiCheckpointContext(documentID: "doc")
+        let word = ZenzaiCheckpointTerm(reading: "キカイ", surface: "奇怪")
+        func makeHistory(_ name: String, corrections: [(String, String, [ZenzaiCheckpointTerm])]) throws -> NagamochiHistoryDisk {
+            let disk = try NagamochiHistoryDisk(
+                root: root, model: self.makeModel(in: root, name: name, data: Data(name.utf8)), backendID: self.backendID)
+            try disk.save(Data(name.utf8))
+            let scopes = GooseDocumentScopes()
+            let checkpoints = try ZenzCorrectionCheckpoints(directoryURL: disk.checkpointDirectory, livePosition: 99, scopes: scopes)
+            for (offset, item) in corrections.enumerated() {
+                try checkpoints.store(reading: item.0, surface: item.1, state: Data([1]), position: offset + 1,
+                                      context: context, scope: nil, aliases: item.2)
+            }
+            try checkpoints.flush(scopes: scopes, includeNewScopes: true)
+            return disk
+        }
+        func pending(_ disk: NagamochiHistoryDisk) throws -> [String]? {
+            try disk.loadPendingCorrections()?.entries.map(\.key.surface)
+        }
+        let changed = try makeHistory("a", corrections: [("ヤマ", "耶麻", []), ("キカイナ", "奇怪な", [word]), ("カワ", "佳話", [])])
+        let untouched = try makeHistory("b", corrections: [("キカイ", "機械", [])])
+
+        var learnedTerms: [Set<ZenzaiCheckpointTerm>] = []
+        try FileManager.default.createDirectory(at: changed.learnedCorrectionDirectory, withIntermediateDirectories: false)
+        XCTAssertEqual(try NagamochiHistoryDisk.forget([word], root: root) { terms, _ in learnedTerms.append(terms) }, [changed.directory])
+        XCTAssertEqual(learnedTerms, [[word, .init(reading: "キカイナ", surface: "奇怪な")]])
+        XCTAssertEqual(try pending(changed), ["耶麻", "佳話"])
+        guard case .none = changed.restore() else { return XCTFail("状態が残っている") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: changed.checkpointDirectory.path))
+        XCTAssertNil(try pending(untouched))
+        guard case .state = untouched.restore() else { return XCTFail("別のモデルの履歴が消えた") }
+
+        // 積み直しが終わる前の削除は、残りの一覧からも除く
+        XCTAssertEqual(try NagamochiHistoryDisk.forget([.init(reading: "ヤマ", surface: "耶麻")], root: root) { _, _ in }, [changed.directory])
+        XCTAssertEqual(try pending(changed), ["佳話"])
+
+        // 辞書から消せない場合は、元の履歴を変えずに失敗する
+        XCTAssertThrowsError(try NagamochiHistoryDisk.forget([.init(reading: "カワ", surface: "佳話")], root: root) { _, _ in
+            throw CocoaError(.fileWriteUnknown)
+        })
+        XCTAssertEqual(try pending(changed), ["佳話"])
+
+        // 入れ替えの途中で終了した場合は、用意した一覧への入れ替えを終える
+        let replacement = changed.directory.deletingLastPathComponent()
+            .appendingPathComponent(NagamochiHistoryDisk.replacementPrefix + self.backendID)
+        let trash = changed.directory.deletingLastPathComponent().appendingPathComponent(NagamochiHistoryDisk.deletingPrefix + "old")
+        try FileManager.default.copyItem(at: changed.directory, to: trash)
+        try FileManager.default.moveItem(at: changed.directory, to: replacement)
+        try NagamochiHistoryDisk.cleanUpLeftovers(root: root)
+        XCTAssertEqual(try pending(changed), ["佳話"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trash.path))
+
+        // 元の履歴が残っている場合は、作りかけの一覧を使用しない
+        try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: false)
+        try NagamochiHistoryDisk.cleanUpLeftovers(root: root)
+        XCTAssertEqual(try pending(changed), ["佳話"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: replacement.path))
+    }
+
     func testCorruptedOrInvalidCheckpointIndexIsDiscardedWithoutTrap() throws {
         let root = try makeRoot()
         let directory = root.appendingPathComponent("checkpoints", isDirectory: true)
