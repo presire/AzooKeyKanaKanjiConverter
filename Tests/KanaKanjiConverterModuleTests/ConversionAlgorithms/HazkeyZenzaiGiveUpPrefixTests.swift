@@ -69,12 +69,17 @@ final class HazkeyZenzaiGiveUpPrefixTests: XCTestCase {
         func constraint(_ cache: Kana2Kanji.ZenzaiCache, _ reading: String) -> [UInt8] {
             cache.getNewConstraint(for: Self.composingText(reading), userDictionary: []).constraint
         }
-        // 評価を保留した後と、履歴が変わった後も同じ条件で扱う
+        // 評価を保留した後も同じ条件で扱う
         let deferred = Self.emptyCache("ああい").carryingEvaluatedCandidate(from: cache)
-        for (cache, appended) in [(cache, "ああい"), (cache.forDifferentHistory(), "ああい"), (deferred, "ああいう")] {
+        for (cache, appended) in [(cache, "ああい"), (deferred, "ああいう")] {
             XCTAssertEqual(constraint(cache, appended), Array("亜".utf8))
             XCTAssertEqual(constraint(cache, "あ"), [])
         }
+        // 履歴を切り替えた場合は、打ち切りの先頭も含めて暫定制約を引き継がない
+        let switched = cache.forDifferentHistory()
+        XCTAssertEqual(constraint(switched, "ああい"), [])
+        XCTAssertEqual(constraint(switched, "あ"), [])
+        XCTAssertNil(switched.evaluatedSatisfyingCandidate)
         XCTAssertNil(Self.emptyCache("あ").carryingEvaluatedCandidate(from: cache).evaluatedSatisfyingCandidate)
     }
 
@@ -84,5 +89,29 @@ final class HazkeyZenzaiGiveUpPrefixTests: XCTestCase {
         let word = DicdataElement(word: "間桐", ruby: "マトウ", cid: CIDData.固有名詞.cid, mid: 100, value: -5)
         let constraint = cache.getNewConstraint(for: Self.composingText("きょうはまとうとあ"), userDictionary: [word])
         XCTAssertEqual(constraint.constraint, Array("今日は".utf8))
+    }
+
+    /// モデルを手放した時は、前のモデルの制約と予測候補を捨てて固定した段のみを残す
+    func testReleasingModelDropsModelDependentCaches() {
+        let converter = KanaKanjiConverter.withoutDictionary()
+        let pinned = Self.candidate([("今日", "キョウ")])
+        let cache = Kana2Kanji.ZenzaiCache(
+            Self.composingText("きょうは"), constraint: .init(Array("今日派".utf8)),
+            satisfyingCandidate: Self.candidate([("今日", "キョウ"), ("派", "ハ")]), prefixCandidates: [pinned]
+        )
+        converter.updateCurrentSessionState {
+            $0.zenzaiCache = cache
+            $0.zenzaiCheckpointID = .live(1)
+            $0.stablePredictionCandidateCache = .init(originalConvertTarget: "きょう", suffixCount: 0, candidates: [pinned])
+        }
+        converter.releaseZenzaiResources()
+        converter.updateCurrentSessionState {
+            XCTAssertEqual($0.zenzaiCache?.prefixCandidates.map(\.text), ["今日"])
+            XCTAssertEqual(
+                $0.zenzaiCache?.getNewConstraint(for: Self.composingText("きょうはあ"), userDictionary: []).constraint,
+                Array("今日".utf8))
+            XCTAssertEqual($0.zenzaiCheckpointID, .none)
+            XCTAssertNil($0.stablePredictionCandidateCache)
+        }
     }
 }

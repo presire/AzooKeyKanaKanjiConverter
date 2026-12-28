@@ -273,6 +273,42 @@ final class ZenzPromptBuilderTests: XCTestCase {
         XCTAssertEqual(constraint, Kana2Kanji.PrefixConstraint(Array("橋".utf8), hasEOS: true, ignoreMemoryAndUserDictionary: true))
     }
 
+    // [Hazkey Community Patch]
+    // 上流 641ef7b の履歴切替時の暫定制約の破棄を、固定した候補の段を複数残すforkのAPIで検証する
+    func testZenzaiCacheDropsProvisionalPrefixWhenHistoryChanges() {
+        var before = ComposingText()
+        before.insertAtCursorPosition("ni", inputStyle: .roman2kana)
+        var after = before
+        after.insertAtCursorPosition("ha", inputStyle: .roman2kana)
+
+        let draft = Candidate(
+            text: "に", value: 0, composingCount: .surfaceCount(1), lastMid: MIDData.一般.mid,
+            data: [.init(word: "に", ruby: "ニ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: 0)]
+        )
+        let longer = Candidate(
+            text: "には", value: 0, composingCount: .surfaceCount(2), lastMid: MIDData.一般.mid,
+            data: [
+                .init(word: "に", ruby: "ニ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: 0),
+                .init(word: "は", ruby: "ハ", cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: 0),
+            ]
+        )
+        let provisionalConstraint = Kana2Kanji.PrefixConstraint(Array(draft.text.utf8))
+        let cache = Kana2Kanji.ZenzaiCache(
+            before, constraint: provisionalConstraint, satisfyingCandidate: draft, evaluatedSatisfyingCandidate: draft
+        )
+        XCTAssertEqual(cache.getNewConstraint(for: after, userDictionary: []), provisionalConstraint)
+
+        let switched = cache.forDifferentHistory()
+        XCTAssertTrue(switched.getNewConstraint(for: after, userDictionary: []).isEmpty)
+        XCTAssertNil(switched.evaluatedSatisfyingCandidate)
+
+        let fixed = cache.settingPrefixCandidate(draft).settingPrefixCandidate(longer).forDifferentHistory()
+        XCTAssertEqual(fixed.prefixCandidates.map(\.text), ["に", "には"])
+        XCTAssertEqual(fixed.getNewConstraint(for: after, userDictionary: []), .init(
+            Array("には".utf8), fixedPrefix: .init(byteCount: "には".utf8.count, rubyCount: 2)
+        ))
+    }
+
     func testZenzEvaluationCacheEvictsLeastRecentlyUsedEntry() {
         let cache = ZenzEvaluationCache(capacity: 2)
         func key(_ prompt: String) -> ZenzEvaluationCacheKey {

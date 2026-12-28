@@ -173,24 +173,11 @@ extension Kana2Kanji {
             )
         }
 
-        // Keep the dictionary lattice and any committed prefix. The new
-        // recurrent state must evaluate the candidate again.
+        // [Hazkey Community Patch]
+        // 前のモデル状態で得た暫定制約と候補を捨てたコピーを返す
+        // 固定した段、辞書ラティス、学習語の保護はそのまま再利用する
         func forDifferentHistory() -> ZenzaiCache {
-            var cache = ZenzaiCache(
-                self.inputData,
-                constraint: self.prefixConstraint,
-                satisfyingCandidate: self.satisfyingCandidate,
-                evaluatedSatisfyingCandidate: nil,
-                // [Hazkey Community Patch]
-                prefixCandidates: self.prefixCandidates,
-                cachedLattice: self.cachedLattice,
-                cachedLatticeInputData: self.cachedLatticeInputData,
-                // [Hazkey Community Patch]
-                // 学習語の保護は履歴と無関係なため、そのまま引き継ぐ
-                wordProtection: self.wordProtection
-            )
-            cache.isGiveUpPrefix = self.isGiveUpPrefix
-            return cache
+            self.removingPrefixCandidate(keeping: self.prefixCandidates)
         }
 
         /// 明示的に受け入れた先頭候補のみを残し、他のキャッシュ内容を破棄したコピーを返す
@@ -505,10 +492,13 @@ extension Kana2Kanji {
         zenzaiMemoizationCache: ZenzaiMemoizationCache,
         inferenceLimit: Int,
         requestRichCandidates: Bool,
+        defersEvaluationForPendingInput: Bool,
         personalizationMode: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         dicdataStoreState: DicdataStoreState,
-        wordProtection: ZenzaiWordProtection = ZenzaiWordProtection()
+        wordProtection: ZenzaiWordProtection = ZenzaiWordProtection(),
+        checkpointID: ZenzEvaluationHistoryKey = .none,
+        preferredLearnedTerms: Set<ZenzaiCheckpointTerm> = []
     ) -> (result: LatticeNode, lattice: Lattice, cache: ZenzaiCache) {
         // [Hazkey Community Patch]
         // 任意のCPU遅延期限 (HAZKEY_ZENZAI_DEADLINE_MS) の監視窓を開く
@@ -528,16 +518,9 @@ extension Kana2Kanji {
         let isJinen = zenz.isJinenModel
         let latticeInputData = Self.zenzaiLatticeInputData(for: inputData)
         let zenzInputCursorPosition = Self.zenzaiInputCursorPosition(for: inputData)
-        let inputStyle = inputData.input.last?.inputStyle ?? .direct
         // [Hazkey Community Patch]
         // 保護する学習語が前回と異なる場合は、前回の制約を引き継がない
         let zenzaiCache = zenzaiCache?.adoptingWordProtection(wordProtection)
-        let defersEvaluationForPendingInput = !requestRichCandidates
-            && personalizationMode == nil
-            && self.resolvePredictiveInputSource(
-                composingText: inputData,
-                inputStyle: inputStyle
-            ).droppedSuffixCount > 0
         let constraintStartedAt = ZenzInferencePerf.shared.now()
         var constraint = zenzaiCache?.getNewConstraint(
             for: latticeInputData,
@@ -549,8 +532,11 @@ extension Kana2Kanji {
         ZenzInferencePerf.shared.count { $0.constraintNanoseconds &+= constraintNanoseconds }
         // [Hazkey Community Patch]
         let prefixCandidates = zenzaiCache?.prefixCandidates(remainingIn: latticeInputData) ?? []
+        // [Hazkey Community Patch]
+        // 鍵は優先する訂正語を含まないため、優先語がある要求はキャッシュを使用しない
         let resolvedConversionCacheKey: ZenzResolvedConversionCacheKey? =
             if !requestRichCandidates,
+               preferredLearnedTerms.isEmpty,
                personalizationMode == nil,
                dicdataStoreState.canShareStaticConversionResults() {
                 Self.resolvedConversionCacheKey(
@@ -558,7 +544,8 @@ extension Kana2Kanji {
                     keyboardLanguage: dicdataStoreState.keyboardLanguage,
                     versionDependentConfig: versionDependentConfig,
                     prefixConstraint: constraint,
-                    inferenceLimit: inferenceLimit
+                    inferenceLimit: inferenceLimit,
+                    checkpointID: checkpointID
                 )
             } else {
                 nil
@@ -647,8 +634,11 @@ extension Kana2Kanji {
             let start = Date()
             // 学習・ユーザ辞書・personalizationの影響がなく、入力と制約が完全一致する
             // 初回draftだけを共有する。後続draftは直前の探索状態に依存するため対象外。
+            // [Hazkey Community Patch]
+            // 優先する訂正語がある要求は辞書の状態が異なるため、下書きを共有しない
             let draftCacheKey: ZenzDraftConversionCacheKey? = if draftIteration == 0,
                                                                  !requestRichCandidates,
+                                                                 preferredLearnedTerms.isEmpty,
                                                                  personalizationMode == nil,
                                                                  dicdataStoreState.canShareStaticConversionResults() {
                 ZenzDraftConversionCacheKey(
@@ -705,7 +695,7 @@ extension Kana2Kanji {
                 // [Hazkey Community Patch]
                 draftResult = self.kana2lattice_all(
                     latticeInputData,
-                    N_best: 2,
+                    N_best: preferredLearnedTerms.isEmpty ? 2 : 3,
                     needTypoCorrection: false,
                     preprocessedLattice: preprocessedLattice,
                     reusesForwardStates: true,
@@ -754,12 +744,22 @@ extension Kana2Kanji {
             let buildNanoseconds = ZenzInferencePerf.shared.elapsed(since: buildStartedAt)
             ZenzInferencePerf.shared.count { $0.candidateBuildNanoseconds &+= buildNanoseconds }
             constructedCandidates.append(contentsOf: zip(draftResult.result.prevs, candidates))
+            // 最初の下書きは適用できる訂正語の表記を優先し、文脈での評価はモデルが行う
+            let preferLearned = !preferredLearnedTerms.isEmpty && draftIteration == 0 && constraint.isEmpty
             var best: (Int, Candidate)?
+            var bestPriority = false
             for (i, cand) in candidates.enumerated() {
-                if let (_, c) = best, cand.value > c.value {
+                let preferred = preferLearned && cand.data.contains {
+                    preferredLearnedTerms.contains(.init(reading: $0.ruby, surface: $0.word))
+                }
+                if let (_, c) = best {
+                    if (preferred && !bestPriority) || (preferred == bestPriority && cand.value > c.value) {
+                        best = (i, cand)
+                        bestPriority = preferred
+                    }
+                } else {
                     best = (i, cand)
-                } else if best == nil {
-                    best = (i, cand)
+                    bestPriority = preferred
                 }
             }
             draftIteration += 1
@@ -978,7 +978,8 @@ extension Kana2Kanji {
         keyboardLanguage: KeyboardLanguage,
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         prefixConstraint: PrefixConstraint,
-        inferenceLimit: Int
+        inferenceLimit: Int,
+        checkpointID: ZenzEvaluationHistoryKey = .none
     ) -> ZenzResolvedConversionCacheKey {
         let latticeInputData = Self.zenzaiLatticeInputData(for: inputData)
         return ZenzResolvedConversionCacheKey(
@@ -989,7 +990,8 @@ extension Kana2Kanji {
             versionDependentConfig: versionDependentConfig,
             prefixConstraint: prefixConstraint,
             inferenceLimit: inferenceLimit,
-            evaluationConvertTarget: inputData.convertTarget
+            evaluationConvertTarget: inputData.convertTarget,
+            checkpointID: checkpointID
         )
     }
 

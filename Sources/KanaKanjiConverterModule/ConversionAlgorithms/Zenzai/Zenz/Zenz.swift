@@ -70,6 +70,12 @@ final class SharedZenzCache: @unchecked Sendable {
     }
 
     // [Hazkey Community Patch]
+    /// 保持中のZenzを手放す
+    func removeAll() {
+        self.lock.withLock { self.cache.removeAll() }
+    }
+
+    // [Hazkey Community Patch]
     // 最後に成功したZenzのみを1件保持する
     private var cache = ZenzSingleEntryCache<Zenz>()
     private let lock = NSLock()
@@ -190,21 +196,100 @@ package final class Zenz {
         self.zenzContext?.isRecurrent ?? false
     }
 
-    func makeCorrectionCheckpoint(
-        term: NagamochiCorrectionTerm,
-        previous: NagamochiCorrectionHistory.Entry?,
-        store: NagamochiCorrectionHistory
-    ) -> (state: Data, position: Int)? {
-        self.inferenceLock.withLock {
-            self.zenzContext?.makeCorrectionCheckpoint(term: term, previous: previous, store: store)
+    // [Hazkey Community Patch]
+    // Nagamochiの訂正履歴 (推論と同じロックで直列化する)
+
+    /// 読み込んだモデルのファイルの同一性
+    var modelFileIdentity: NagamochiHistoryDisk.FileIdentity? {
+        self.zenzContext?.modelFileIdentity
+    }
+
+    /// 訂正を最新の訂正履歴へ追記する
+    func recordHistory(
+        _ records: [KanaKanjiConverter.ZenzaiHistoryRecord],
+        checkpointContext: KanaKanjiConverter.ZenzaiCheckpointContext?
+    ) throws -> Bool {
+        try self.inferenceLock.withLock {
+            try self.zenzContext?.appendHistory(records, checkpointContext: checkpointContext) ?? false
         }
     }
 
-    func selectCorrectionCheckpoint(
-        _ entry: NagamochiCorrectionHistory.Entry?, store: NagamochiCorrectionHistory? = nil
-    ) -> UUID? {
+    /// 指定の場所のチェックポイントの索引を開く
+    func configureCorrectionCheckpoints(directoryURL: URL, compressesStates: Bool) throws -> Bool {
+        try self.inferenceLock.withLock {
+            try self.zenzContext?.configureCorrectionCheckpoints(
+                directoryURL: directoryURL, compressesStates: compressesStates
+            ) ?? false
+        }
+    }
+
+    func flushCorrectionCheckpoints(includeNewScopes: Bool) throws {
+        try self.inferenceLock.withLock {
+            try self.zenzContext?.flushCorrectionCheckpoints(includeNewScopes: includeNewScopes)
+        }
+    }
+
+    func checkpointTerms() -> Set<ZenzaiCheckpointTerm> {
         self.inferenceLock.withLock {
-            self.zenzContext?.selectCorrectionCheckpoint(entry, store: store)
+            self.zenzContext?.checkpointTerms ?? []
+        }
+    }
+
+    /// 訂正履歴を使用しない評価へ切り替える (学習を使用しない要求と、再帰型でないモデル)
+    func selectNoHistory() -> ZenzHistorySelection {
+        self.inferenceLock.withLock {
+            self.zenzContext?.selectNoHistory() ?? .init()
+        }
+    }
+
+    func selectHistoryCheckpoint(
+        reading: String,
+        context: KanaKanjiConverter.ZenzaiCheckpointContext?,
+        learnedTerms: Set<ZenzaiCheckpointTerm>,
+        userDictionaryTerms: [ZenzaiCheckpointTerm],
+        learnedCorrectionTerms: [ZenzaiCheckpointTerm]
+    ) -> ZenzHistorySelection {
+        self.inferenceLock.withLock {
+            self.zenzContext?.selectHistoryCheckpoint(
+                reading: reading,
+                context: context,
+                learnedTerms: learnedTerms,
+                userDictionaryTerms: userDictionaryTerms,
+                learnedCorrectionTerms: learnedCorrectionTerms
+            ) ?? .init()
+        }
+    }
+
+    func snapshotCorrectionHistory() -> Data? {
+        self.inferenceLock.withLock {
+            self.zenzContext?.snapshotCorrectionHistory()
+        }
+    }
+
+    func restoreCorrectionHistory(_ data: Data) -> Bool {
+        self.inferenceLock.withLock {
+            self.zenzContext?.restoreCorrectionHistory(data) ?? false
+        }
+    }
+
+    /// メモリ上の訂正履歴と索引を捨てる (ファイルは変更しない)
+    func discardCorrectionHistory() {
+        self.inferenceLock.withLock {
+            self.zenzContext?.discardCorrectionHistory()
+        }
+    }
+
+    /// 状態を消せずに最新の訂正履歴を失ったか
+    var lostCorrectionHistory: Bool {
+        self.inferenceLock.withLock {
+            self.zenzContext?.lostCorrectionHistory ?? false
+        }
+    }
+
+    /// lostCorrectionHistoryを返してfalseへ戻す
+    func consumeLostCorrectionHistory() -> Bool {
+        self.inferenceLock.withLock {
+            self.zenzContext?.consumeLostCorrectionHistory() ?? false
         }
     }
 
@@ -279,12 +364,15 @@ package final class Zenz {
             guard let zenzContext else {
                 return ""
             }
-            _ = zenzContext.selectCorrectionCheckpoint(nil, store: nil)
-            return ZenzPureGreedyDecoder.decode(
-                context: zenzContext,
-                leftSideContext: pureInput,
-                maxCount: maxCount
-            )
+            // [Hazkey Community Patch]
+            // 候補評価の土台を変えずに、訂正履歴なしで生成する
+            return zenzContext.withoutHistory {
+                ZenzPureGreedyDecoder.decode(
+                    context: zenzContext,
+                    leftSideContext: pureInput,
+                    maxCount: maxCount
+                )
+            }
         }
     }
 
@@ -299,15 +387,18 @@ package final class Zenz {
             guard let zenzContext else {
                 return []
             }
-            _ = zenzContext.selectCorrectionCheckpoint(nil, store: nil)
-            return ZenzaiTypoCandidateGenerator.generate(
-                context: zenzContext,
-                leftSideContext: leftSideContext,
-                composingText: composingText,
-                inputStyle: inputStyle,
-                experimentalConfig: experimentalConfig,
-                cache: cache
-            )
+            // [Hazkey Community Patch]
+            // 候補評価の土台を変えずに、訂正履歴なしで生成する
+            return zenzContext.withoutHistory {
+                ZenzaiTypoCandidateGenerator.generate(
+                    context: zenzContext,
+                    leftSideContext: leftSideContext,
+                    composingText: composingText,
+                    inputStyle: inputStyle,
+                    experimentalConfig: experimentalConfig,
+                    cache: cache
+                )
+            }
         }
     }
 }

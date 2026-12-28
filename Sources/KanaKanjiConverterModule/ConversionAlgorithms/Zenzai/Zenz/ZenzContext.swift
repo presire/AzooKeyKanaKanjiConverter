@@ -180,9 +180,9 @@ public struct ZenzInferencePerfCounters: Sendable, Equatable {
     public var tokenizeRetryCount = 0
     /// RichLogitsRowStore.beginInferenceとassembleの時間 (ナノ秒)
     public var richAssembleNanoseconds: UInt64 = 0
-    /// selectCorrectionCheckpointとmakeCorrectionCheckpoint全体の時間 (ナノ秒)
+    /// 訂正履歴の選択・追記・再生・書き出しの時間 (ナノ秒)
     public var checkpointNanoseconds: UInt64 = 0
-    /// selectCorrectionCheckpointとmakeCorrectionCheckpointの回数
+    /// 訂正履歴の選択・追記・再生・書き出しの回数
     public var checkpointCount = 0
     /// matchingNagamochiTermsの時間 (ナノ秒)
     public var nagamochiTermsNanoseconds: UInt64 = 0
@@ -718,6 +718,9 @@ struct ZenzResolvedConversionCacheKey: Equatable, Hashable {
     ///
     /// - Note: [Hazkey Community Patch]
     var evaluationConvertTarget: String
+    // [Hazkey Community Patch]
+    // 訂正履歴の土台が異なる結果を共有しない
+    var checkpointID: ZenzEvaluationHistoryKey = .none
 }
 
 struct ZenzDraftConversionCacheKey: Equatable, Hashable {
@@ -966,6 +969,7 @@ final class SharedZenzModel {
     /// - Throws: モデルや語彙の読み込みに失敗した場合
     init(path: String, deviceConfig: ZenzaiDeviceConfig) throws {
         ZenzBackend.initializeIfNeeded()
+        self.fileIdentity = NagamochiHistoryDisk.FileIdentity(URL(fileURLWithPath: path))
         var modelParams = llama_model_default_params()
         #if Zenzai
         modelParams.n_gpu_layers = deviceConfig.gpuLayers
@@ -1018,6 +1022,12 @@ final class SharedZenzModel {
 
     let model: OpaquePointer
     let vocab: OpaquePointer
+
+    /// 読み込む直前のファイルの同一性 (同じパスで差し替えられたことの検出に使用する)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    let fileIdentity: NagamochiHistoryDisk.FileIdentity?
 
     /// GGUFのgeneral.architectureの値
     ///
@@ -1199,6 +1209,11 @@ final class SharedZenzModelCache: @unchecked Sendable {
         "\(path)#\(deviceConfig.deviceName ?? "")#\(deviceConfig.gpuLayers)"
     }
 
+    /// 保持中のモデルを手放す
+    func removeAll() {
+        self.lock.withLock { self.cache.removeAll() }
+    }
+
     private var cache = ZenzSingleEntryCache<SharedZenzModel>()
     private let lock = NSLock()
 }
@@ -1302,33 +1317,72 @@ final class ZenzContext {
     private let n_len: Int32 = 512
     private let evalSeqId: llama_seq_id = 0
     private let inputPredictionSeqId: llama_seq_id = 1
-    /// 選んだ訂正履歴の状態を置くシーケンス (再帰型モデルのみ)
-    ///
-    /// - Note: [Hazkey Community Patch]
-    ///   Nagamochiの訂正履歴 (Linux)
-    private let historySeqId: llama_seq_id = 2
-    /// 訂正履歴の状態を作成する作業用のシーケンス (再帰型モデルのみ)
-    ///
-    /// - Note: [Hazkey Community Patch]
-    ///   Nagamochiの訂正履歴 (Linux)
-    private let correctionStagingSeqId: llama_seq_id = 3
-    /// 履歴用シーケンスへ読み込んだ訂正履歴 (IDと次に読ませる位置)
-    ///
-    /// 評価用シーケンスはこの状態の続きから推論する
-    ///
-    /// - Note: [Hazkey Community Patch]
-    ///   Nagamochiの訂正履歴 (Linux)
-    private var history: (id: UUID, position: Int)?
     /// 評価用プロンプトの固定接頭辞の状態を置くシーケンス (再帰型モデルのみ)
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
-    private let stablePrefixSeqId: llama_seq_id = 4
-    /// 固定接頭辞のシーケンスへ読ませたトークン列と、その時に使用していた訂正履歴のID
+    private let stablePrefixSeqId: llama_seq_id = 2
+    /// 訂正を順に積んだ最新の訂正履歴を置くシーケンス (再帰型モデルのみ)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var historySeqId: llama_seq_id = 3
+    /// 最新の訂正履歴を更新する作業用のシーケンス (成功時にhistorySeqIdと交換する)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var historyStagingSeqId: llama_seq_id = 4
+    /// チェックポイントの復元と語の再生に使用するシーケンス (再帰型モデルのみ)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private let checkpointSeqId: llama_seq_id = 5
+    /// 最新の訂正履歴の長さ (次に読ませる位置)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var historyLength = 0
+    /// 最新の訂正履歴の鍵の番号 (追記・復元・消去のたびに更新する)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var liveHistorySerial = ZenzHistorySerial.next()
+    /// 評価の土台
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var evaluationBase = EvaluationBase.live
+    /// trueの間は訂正履歴を使用せずに推論する
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var historySuspended = false
+    /// 評価用シーケンスの状態を作成した時の土台の鍵
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var evaluationSequenceKey = ZenzEvaluationHistoryKey.none
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var correctionCheckpoints: ZenzCorrectionCheckpoints?
+    /// チェックポイントの索引を開くたびに更新する番号
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var checkpointStoreSerial: UInt64 = 0
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private var documentScopes = GooseDocumentScopes()
+    /// 状態を消せずに最新の訂正履歴を失ったか
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private(set) var lostCorrectionHistory = false
+    /// 固定接頭辞のシーケンスへ読ませたトークン列と、その時の土台の鍵
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
-    private var stablePrefix: (tokens: [llama_token], historyID: UUID?)?
+    private var stablePrefix: (tokens: [llama_token], key: ZenzEvaluationHistoryKey)?
     /// 固定接頭辞のチェックポイントを使用する最小のトークン数
     ///
     /// 短い接頭辞は再作成の費用が削減分を上回るため使用しない
@@ -1478,9 +1532,9 @@ final class ZenzContext {
         ctx_params.offload_kqv = deviceConfig.gpuLayers > 0
         #endif
         // [Hazkey Community Patch]
-        // 再帰型モデルの設定 (上流のNagamochiバックエンドの4本に固定接頭辞用の1本を加える、n_ubatchは64のまま)
+        // 再帰型モデルの設定 (評価・入力予測・固定接頭辞・訂正履歴2本・チェックポイント、n_ubatchは64のまま)
         if recurrent {
-            ctx_params.n_seq_max = 5
+            ctx_params.n_seq_max = 6
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED
         }
         // 推論時間は呼び出し側で計測する
@@ -1742,8 +1796,7 @@ final class ZenzContext {
         self.richLogitsRows.release()
         // [Hazkey Community Patch]
         // 再作成したコンテキストには訂正履歴と固定接頭辞の状態が無い
-        self.history = nil
-        self.stablePrefix = nil
+        self.forgetSequenceStates()
     }
 
     /// 再帰型モデルの状態を続きから読ませられる接頭辞の長さを決める
@@ -1807,11 +1860,19 @@ final class ZenzContext {
         }
         let memory = llama_get_memory(self.context)
         // [Hazkey Community Patch]
-        // 訂正履歴の続きから読ませる長さ (評価用シーケンスのみ)
-        let historyLength = seqId == self.evalSeqId ? self.history?.position ?? 0 : 0
+        // 評価用シーケンスは訂正履歴の土台の続きから読ませる
+        let isEvaluation = seqId == self.evalSeqId
+        let base = isEvaluation ? self.evaluationSource : (seqId: self.historySeqId, length: 0)
+        let historyKey = self.evaluationHistoryKey
+        let historyLength = base.length
         guard historyLength <= Int(Int32.max) - tokens.count else {
             debug("error: the correction history position overflows")
             return nil
+        }
+        // [Hazkey Community Patch]
+        // 別の土台から作成した状態の続きは読ませない
+        if isEvaluation, self.evaluationSequenceKey != historyKey {
+            self.prevInputBySeq[seqId] = nil
         }
         var prefixCount = Self.recurrentContinuation(
             previous: self.prevInputBySeq[seqId] ?? [],
@@ -1823,7 +1884,7 @@ final class ZenzContext {
         var reusedCount = prefixCount
         if prefixCount == 0 {
             self.prevInputBySeq[seqId] = nil
-            guard Self.measureMemorySequenceOperation({ llama_memory_seq_rm(memory, seqId, 0, -1) }) else {
+            guard self.clearSequenceOrReset(seqId) else {
                 debug("error: could not clear the recurrent state of sequence \(seqId)")
                 return nil
             }
@@ -1834,7 +1895,7 @@ final class ZenzContext {
                count >= Self.minimumStablePrefixTokens,
                count <= logitsStart,
                count < tokens.count,
-               let reused = self.prepareStablePrefix(Array(tokens[..<count]), historyLength: historyLength, isRichEvaluation: isRichEvaluation) {
+               let reused = self.prepareStablePrefix(Array(tokens[..<count]), isRichEvaluation: isRichEvaluation) {
                 Self.measureMemorySequenceOperation { llama_memory_seq_cp(memory, self.stablePrefixSeqId, seqId, 0, -1) }
                 if Self.measureMemorySequenceOperation({ llama_memory_seq_pos_max(memory, seqId) }) == llama_pos(historyLength + count - 1) {
                     prefixCount = count
@@ -1843,16 +1904,13 @@ final class ZenzContext {
                     debug("error: could not copy the stable prefix to sequence \(seqId)")
                     self.stablePrefix = nil
                     _ = self.clearSequence(self.stablePrefixSeqId)
-                    guard Self.measureMemorySequenceOperation({ llama_memory_seq_rm(memory, seqId, 0, -1) }) else { return nil }
+                    guard self.clearSequenceOrReset(seqId) else { return nil }
                 }
             }
-            if prefixCount == 0, historyLength > 0 {
-                Self.measureMemorySequenceOperation { llama_memory_seq_cp(memory, self.historySeqId, seqId, 0, -1) }
-                guard Self.measureMemorySequenceOperation({ llama_memory_seq_pos_max(memory, seqId) }) == llama_pos(historyLength - 1) else {
-                    debug("error: could not copy the correction history to sequence \(seqId)")
-                    _ = Self.measureMemorySequenceOperation { llama_memory_seq_rm(memory, seqId, 0, -1) }
-                    return nil
-                }
+            if prefixCount == 0, !self.copyState(from: base.seqId, length: historyLength, to: seqId) {
+                debug("error: could not copy the correction history to sequence \(seqId)")
+                _ = self.clearSequenceOrReset(seqId)
+                return nil
             }
         }
         self.batch.n_tokens = 0
@@ -1861,7 +1919,7 @@ final class ZenzContext {
         }
         guard llama_decode(self.context, self.batch) == 0 else {
             debug("llama_decode() failed for the recurrent model")
-            _ = Self.measureMemorySequenceOperation { llama_memory_seq_rm(memory, seqId, 0, -1) }
+            _ = self.clearSequenceOrReset(seqId)
             self.prevInputBySeq[seqId] = nil
             return nil
         }
@@ -1875,41 +1933,40 @@ final class ZenzContext {
             }
         }
         self.prevInputBySeq[seqId] = tokens
+        if isEvaluation {
+            self.evaluationSequenceKey = historyKey
+        }
         return llama_get_logits(self.context)
     }
 
     /// 固定接頭辞のシーケンスに指定のトークン列の状態を用意する
     ///
-    /// 同じトークン列と訂正履歴で作成した状態があればそのまま使用し、無ければ訂正履歴の続きから読ませて再作成する
+    /// 同じトークン列と土台の鍵で作成した状態があればそのまま使用し、無ければ土台の続きから読ませて再作成する
     ///
     /// - Parameters:
     ///   - prefix: 固定接頭辞のトークン列
-    ///   - historyLength: 訂正履歴の長さ (使用しない場合は0)
     ///   - isRichEvaluation: 候補一覧用の評価かどうか (推論回数の内訳に使用する)
     /// - Returns: 既存の状態を使用した場合はtrue、再作成した場合はfalse、失敗時はnil
     ///
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの固定接頭辞のチェックポイント
-    private func prepareStablePrefix(_ prefix: [llama_token], historyLength: Int, isRichEvaluation: Bool) -> Bool? {
-        let historyID = historyLength > 0 ? self.history?.id : nil
-        if let stablePrefix, stablePrefix.historyID == historyID, stablePrefix.tokens == prefix {
+    private func prepareStablePrefix(_ prefix: [llama_token], isRichEvaluation: Bool) -> Bool? {
+        let key = self.evaluationHistoryKey
+        if let stablePrefix, stablePrefix.key == key, stablePrefix.tokens == prefix {
             return true
         }
-        let memory = llama_get_memory(self.context)
         self.stablePrefix = nil
-        guard self.clearSequence(self.stablePrefixSeqId) else { return nil }
-        if historyLength > 0 {
-            Self.measureMemorySequenceOperation { llama_memory_seq_cp(memory, self.historySeqId, self.stablePrefixSeqId, 0, -1) }
-            guard self.sequencePosition(self.stablePrefixSeqId) == historyLength - 1 else {
-                debug("error: could not copy the correction history to the stable prefix sequence")
-                _ = self.clearSequence(self.stablePrefixSeqId)
-                return nil
-            }
+        guard self.clearSequenceOrReset(self.stablePrefixSeqId) else { return nil }
+        let base = self.evaluationSource
+        guard self.copyState(from: base.seqId, length: base.length, to: self.stablePrefixSeqId) else {
+            debug("error: could not copy the correction history to the stable prefix sequence")
+            _ = self.clearSequenceOrReset(self.stablePrefixSeqId)
+            return nil
         }
-        guard self.decodeSequence(prefix, position: historyLength, seqId: self.stablePrefixSeqId),
-              self.sequencePosition(self.stablePrefixSeqId) == historyLength + prefix.count - 1 else {
+        guard self.decodeSequence(prefix, position: base.length, seqId: self.stablePrefixSeqId),
+              self.sequencePosition(self.stablePrefixSeqId) == base.length + prefix.count - 1 else {
             debug("error: could not decode the stable prefix")
-            _ = self.clearSequence(self.stablePrefixSeqId)
+            _ = self.clearSequenceOrReset(self.stablePrefixSeqId)
             return nil
         }
         ZenzInferencePerf.shared.count {
@@ -1920,78 +1977,375 @@ final class ZenzContext {
                 $0.richFedTokenCount += prefix.count
             }
         }
-        self.stablePrefix = (prefix, historyID)
+        self.stablePrefix = (prefix, key)
         return false
     }
 
-    /// 訂正を読ませた再帰型モデルの状態を作成する
-    ///
-    /// 同じ訂正の直前の状態があればその続きから、無ければ先頭から訂正の記録を読ませ、作業用シーケンスの状態を書き出す
-    ///
-    /// 作業用シーケンスは成功・失敗のどちらでも消して返す
-    ///
-    /// - Parameters:
-    ///   - term: 記録する訂正
-    ///   - previous: 同じ訂正と文脈の直前の記録
-    ///   - store: 直前の記録の状態を読む訂正履歴
-    /// - Returns: 状態と次に読ませる位置 (失敗時と再帰型でないモデルではnil)
-    ///
-    /// - Note: [Hazkey Community Patch]
-    ///   上流のNeuralRuntime経路をllama.cppの直接呼び出しへ移植
-    func makeCorrectionCheckpoint(
-        term: NagamochiCorrectionTerm,
-        previous: NagamochiCorrectionHistory.Entry?,
-        store: NagamochiCorrectionHistory
-    ) -> (state: Data, position: Int)? {
-        // [Hazkey Community Patch]
-        // 計測有効時にチェックポイント処理の時間とllama.cppの計測値を回収する
-        let perfStart = ZenzInferencePerf.shared.now()
-        defer {
-            if perfStart != 0 {
-                let elapsed = ZenzInferencePerf.shared.elapsed(since: perfStart)
-                ZenzInferencePerf.shared.count {
-                    $0.checkpointNanoseconds &+= elapsed
-                    $0.checkpointCount += 1
-                }
-                Self.consumeLlamaPerf(on: self.context)
-            }
-        }
-        let sequence = self.correctionStagingSeqId
-        guard self.isRecurrent, self.clearSequence(sequence) else { return nil }
-        defer { _ = self.clearSequence(sequence) }
-        var start = 0
-        if let previous, let state = store.load(previous),
-           self.restoreSequence(state, into: sequence),
-           self.sequencePosition(sequence) == previous.position - 1 {
-            start = previous.position
-        } else {
-            guard self.clearSequence(sequence) else { return nil }
-        }
-        let record = ZenzPromptBuilder.correctionHistoryRecord(reading: term.reading, surface: term.surface)
-        let tokens = self.encode(record, addBOS: start == 0, addEOS: true)
-        guard !tokens.isEmpty, tokens.count <= Int(self.n_len),
-              start < Int(Int32.max) - tokens.count - Int(self.n_len),
-              self.decodeSequence(tokens, position: start, seqId: sequence),
-              let state = self.snapshotSequence(sequence) else { return nil }
-        return (state, start + tokens.count)
+    // [Hazkey Community Patch]
+    // Nagamochiの訂正履歴 (上流のNeuralRuntime経路をllama.cppの直接呼び出しへ移植)
+
+    /// 読み込んだモデルのファイルの同一性
+    var modelFileIdentity: NagamochiHistoryDisk.FileIdentity? {
+        self.sharedModel.fileIdentity
     }
 
-    /// 変換に使用する訂正履歴の状態を履歴用シーケンスへ読み込む
+    /// 評価の土台
+    private enum EvaluationBase {
+        case none
+        case live
+        case checkpoint(id: UInt64, length: Int)
+        case userDictionary(serial: UInt64, length: Int, source: ZenzEvaluationHistoryKey, terms: [ZenzaiCheckpointTerm])
+    }
+
+    /// 現在の評価の土台の鍵
+    var evaluationHistoryKey: ZenzEvaluationHistoryKey {
+        guard self.isRecurrent, !self.historySuspended else { return .none }
+        switch self.evaluationBase {
+        case .none:
+            return .none
+        case .live:
+            return .live(self.liveHistorySerial)
+        case .checkpoint(let id, _):
+            return .checkpoint(store: self.checkpointStoreSerial, id: id)
+        case .userDictionary(let serial, _, _, _):
+            return .userDictionary(serial)
+        }
+    }
+
+    /// 評価の土台の状態があるシーケンスと長さ
+    private var evaluationSource: (seqId: llama_seq_id, length: Int) {
+        guard !self.historySuspended else { return (self.historySeqId, 0) }
+        switch self.evaluationBase {
+        case .none:
+            return (self.historySeqId, 0)
+        case .live:
+            return (self.historySeqId, self.historyLength)
+        case .checkpoint(_, let length), .userDictionary(_, let length, _, _):
+            return (self.checkpointSeqId, length)
+        }
+    }
+
+    /// 訂正を最新の訂正履歴へ追記する
     ///
-    /// 選んだ記録が読み込み済みなら何もしない
-    ///
-    /// 切り替える場合は評価用シーケンスも消し、次の推論で新しい状態から読ませ直す
+    /// 計算かチェックポイントの書き込みに失敗した場合は、最新の訂正履歴と索引と文書の照合を変えない
     ///
     /// - Parameters:
-    ///   - entry: 使用する記録 (nilなら訂正履歴を使用しない)
-    ///   - store: 記録の状態を読む訂正履歴
-    /// - Returns: 読み込んだ記録のID (使用しない場合と失敗時はnil)
+    ///   - records: 追記する記録 (確定順)
+    ///   - checkpointContext: 訂正の時点の状態を索引へ記録する場合の周辺の文脈
+    /// - Returns: 追記できたかどうか
+    /// - Throws: チェックポイントを書き込めなかった場合
+    func appendHistory(
+        _ records: [KanaKanjiConverter.ZenzaiHistoryRecord],
+        checkpointContext: KanaKanjiConverter.ZenzaiCheckpointContext?
+    ) throws -> Bool {
+        guard self.isRecurrent, !records.isEmpty else { return false }
+        return try self.measureHistoryOperation {
+            var tokens: [llama_token] = []
+            var correctionEnds: [Int: (index: Int, reading: String, surface: String)] = [:]
+            for (index, record) in records.enumerated() {
+                let text: String
+                switch record {
+                case .confirmation(let surface):
+                    // 通常の確定を積むと訂正の効果が薄れるため、文書のまとまりの照合にのみ使用する
+                    guard Self.isValidHistoryText(surface) else { return false }
+                    continue
+                case .correction(let reading, let surface):
+                    // 検索キーにできない訂正を状態のみへ積まない (検索キーは空白を除くため、元の読みも調べる)
+                    guard Self.isValidHistoryText(reading), reading.count <= ZenzaiCheckpointTerm.maxTextLength,
+                          !reading.contains(where: \.isNewline),
+                          ZenzaiCheckpointTerm(reading: reading, surface: surface).canUseAsDictionaryHistory else { return false }
+                    text = ZenzPromptBuilder.correctionHistoryRecord(reading: reading, surface: surface)
+                }
+                let recordTokens = self.encode(text, addBOS: false, addEOS: true)
+                guard recordTokens.count > 1 else { return false }
+                tokens.append(contentsOf: recordTokens)
+                if checkpointContext != nil, self.correctionCheckpoints != nil,
+                   case .correction(let reading, let surface) = record {
+                    correctionEnds[tokens.count] = (index, reading, surface)
+                }
+            }
+            guard !tokens.isEmpty else { return false }
+            let baseLength = self.historyLength
+            let staging = self.historyStagingSeqId
+            guard baseLength < Int(Int32.max) - Int(self.n_len) - tokens.count,
+                  self.clearSequenceOrReset(staging) else { return false }
+            // 成功時は交換前の最新の訂正履歴、失敗時は途中まで進んだ状態を消す
+            defer { _ = self.clearSequenceOrReset(self.historyStagingSeqId) }
+            guard self.copyState(from: self.historySeqId, length: baseLength, to: staging) else { return false }
+            var checkpoints: [(index: Int, reading: String, surface: String, position: Int, state: Data)] = []
+            var lowerBound = 0
+            for boundary in Set(correctionEnds.keys).union([tokens.count]).sorted() {
+                for start in stride(from: lowerBound, to: boundary, by: Int(self.n_len)) {
+                    let end = min(start + Int(self.n_len), boundary)
+                    guard self.decodeSequence(Array(tokens[start..<end]), position: baseLength + start, seqId: staging),
+                          self.sequencePosition(staging) == baseLength + end - 1 else {
+                        debug("error: could not decode the correction history")
+                        return false
+                    }
+                }
+                if let record = correctionEnds[boundary] {
+                    if let state = self.snapshotSequence(staging) {
+                        checkpoints.append((record.index, record.reading, record.surface, baseLength + boundary, state))
+                    } else {
+                        NSLog("Could not save the state of a Nagamochi correction")
+                    }
+                }
+                lowerBound = boundary
+            }
+            if let checkpointContext, let correctionCheckpoints = self.correctionCheckpoints {
+                let documentScopes = self.documentScopes.copy()
+                let scopes = checkpointContext.inferDocumentScope
+                    ? Self.indexConfirmedScopes(records, left: checkpointContext.left, into: documentScopes) : [:]
+                try correctionCheckpoints.addingAtomically {
+                    for checkpoint in checkpoints {
+                        try correctionCheckpoints.store(
+                            reading: checkpoint.reading, surface: checkpoint.surface, state: checkpoint.state,
+                            position: checkpoint.position, context: checkpointContext, scope: scopes[checkpoint.index],
+                            aliases: checkpointContext.correctionTerms[checkpoint.index] ?? []
+                        )
+                    }
+                }
+                self.documentScopes = documentScopes
+            }
+            // チェックポイントを書き込めた場合にのみ最新の訂正履歴を進める
+            self.historyStagingSeqId = self.historySeqId
+            self.historySeqId = staging
+            self.historyLength = baseLength + tokens.count
+            self.liveHistorySerial = ZenzHistorySerial.next()
+            return true
+        }
+    }
+
+    private static func indexConfirmedScopes(
+        _ records: [KanaKanjiConverter.ZenzaiHistoryRecord], left: String, into documentScopes: GooseDocumentScopes
+    ) -> [Int: UInt64] {
+        var scopes: [Int: UInt64] = [:]
+        var context = left
+        var pending = ""
+        for (index, record) in records.enumerated() {
+            switch record {
+            case .confirmation(let surface):
+                pending += surface
+            case .correction(_, let surface):
+                if !pending.isEmpty {
+                    _ = documentScopes.append(left: context, surface: pending)
+                    context = String((context + pending).suffix(40))
+                    pending = ""
+                }
+                scopes[index] = documentScopes.append(left: context, surface: surface)
+                context = String((context + surface).suffix(40))
+            }
+        }
+        if !pending.isEmpty {
+            _ = documentScopes.append(left: context, surface: pending)
+        }
+        return scopes
+    }
+
+    private static func isValidHistoryText(_ text: String) -> Bool {
+        !text.isEmpty && !text.unicodeScalars.contains(where: { (0xEE00...0xEE08).contains($0.value) })
+    }
+
+    /// 最新の訂正履歴の状態を書き出す (空の場合はnil)
+    func snapshotCorrectionHistory() -> Data? {
+        guard self.isRecurrent, self.historyLength > 0 else { return nil }
+        return self.measureHistoryOperation { self.snapshotSequence(self.historySeqId) }
+    }
+
+    /// 書き出した最新の訂正履歴を、空の訂正履歴へ読み込む
+    func restoreCorrectionHistory(_ data: Data) -> Bool {
+        guard self.isRecurrent, self.historyLength == 0, !data.isEmpty else { return false }
+        return self.measureHistoryOperation {
+            let staging = self.historyStagingSeqId
+            guard self.clearSequenceOrReset(staging) else { return false }
+            defer { _ = self.clearSequenceOrReset(self.historyStagingSeqId) }
+            guard self.restoreSequence(data, into: staging) else { return false }
+            let last = self.sequencePosition(staging)
+            guard last >= 0, last < Int(Int32.max) - Int(self.n_len) - 1 else { return false }
+            self.historyStagingSeqId = self.historySeqId
+            self.historySeqId = staging
+            self.historyLength = last + 1
+            self.liveHistorySerial = ZenzHistorySerial.next()
+            self.evaluationBase = .live
+            return true
+        }
+    }
+
+    /// チェックポイントの索引を開く
     ///
-    /// - Note: [Hazkey Community Patch]
-    ///   上流のNeuralRuntime経路をllama.cppの直接呼び出しへ移植
-    func selectCorrectionCheckpoint(_ entry: NagamochiCorrectionHistory.Entry?, store: NagamochiCorrectionHistory?) -> UUID? {
-        // [Hazkey Community Patch]
-        // 計測有効時にチェックポイント処理の時間とllama.cppの計測値を回収する
+    /// - Returns: 指定の場所の索引を使用する場合はtrue (再帰型でないモデルと、別の場所を開いている場合はfalse)
+    func configureCorrectionCheckpoints(directoryURL: URL, compressesStates: Bool) throws -> Bool {
+        guard self.isRecurrent else { return false }
+        if let existing = self.correctionCheckpoints {
+            return existing.directoryURL == directoryURL
+        }
+        self.correctionCheckpoints = try ZenzCorrectionCheckpoints(
+            directoryURL: directoryURL, livePosition: self.historyLength, scopes: self.documentScopes,
+            compressesStates: compressesStates
+        )
+        self.checkpointStoreSerial = ZenzHistorySerial.next()
+        return true
+    }
+
+    func flushCorrectionCheckpoints(includeNewScopes: Bool) throws {
+        try self.correctionCheckpoints?.flush(scopes: self.documentScopes, includeNewScopes: includeNewScopes)
+    }
+
+    var checkpointTerms: Set<ZenzaiCheckpointTerm> {
+        self.correctionCheckpoints?.terms ?? []
+    }
+
+    /// 訂正履歴を使用しない評価へ切り替える
+    func selectNoHistory() -> ZenzHistorySelection {
+        if self.isRecurrent {
+            self.evaluationBase = .none
+        }
+        return .init()
+    }
+
+    /// 文脈と語に対応する評価の土台を選ぶ
+    ///
+    /// 過去の訂正と一致しなければ履歴なしを土台にし、必要に応じて語を後ろへ再生する
+    func selectHistoryCheckpoint(
+        reading: String,
+        context: KanaKanjiConverter.ZenzaiCheckpointContext?,
+        learnedTerms: Set<ZenzaiCheckpointTerm>,
+        userDictionaryTerms: [ZenzaiCheckpointTerm],
+        learnedCorrectionTerms: [ZenzaiCheckpointTerm]
+    ) -> ZenzHistorySelection {
+        guard self.isRecurrent else { return .init() }
+        return self.measureHistoryOperation {
+            var match: ZenzCorrectionCheckpoints.Entry?
+            if let context, let store = self.correctionCheckpoints {
+                match = context.useLearnedCandidates
+                    ? store.select(
+                        terms: learnedTerms, context: context, scopes: self.documentScopes,
+                        competingReadings: Set(userDictionaryTerms.map(\.reading))
+                    )
+                    : store.select(reading: reading, context: context, scopes: self.documentScopes)
+            }
+            let plan = ZenzHistoryPlan(
+                matchedTerms: match.map { [$0.key.term] + ($0.aliases ?? []) },
+                matchedPosition: match?.position,
+                lastLength: self.historyLength,
+                learnedTerms: learnedTerms,
+                userDictionaryTerms: userDictionaryTerms,
+                learnedCorrectionTerms: learnedCorrectionTerms,
+                checkpointTerms: self.checkpointTerms
+            )
+            return self.applyHistoryPlan(plan, match: plan.matched ? match : nil)
+        }
+    }
+
+    private func applyHistoryPlan(
+        _ plan: ZenzHistoryPlan, match: ZenzCorrectionCheckpoints.Entry?
+    ) -> ZenzHistorySelection {
+        let checkpoint = plan.usesCheckpoint ? match : nil
+        var selection = ZenzHistorySelection(
+            matched: plan.matched, restored: checkpoint != nil, preferredLearnedTerms: plan.preferredLearnedTerms
+        )
+        // 同じ訂正でも、後から別の訂正を追記すると土台が最新の状態からチェックポイントへ変わるため、鍵の全体で比較する
+        let source: ZenzEvaluationHistoryKey = if let checkpoint {
+            .checkpoint(store: self.checkpointStoreSerial, id: checkpoint.id)
+        } else {
+            plan.matched ? .live(self.liveHistorySerial) : .none
+        }
+        let isAlreadySelected = if case .userDictionary(_, _, let current, let terms) = self.evaluationBase {
+            current == source && terms == plan.hints
+        } else {
+            self.evaluationHistoryKey == source && plan.hints.isEmpty
+        }
+        if !isAlreadySelected {
+            guard self.selectBase(checkpoint: checkpoint, usesLatest: plan.matched) else { return self.selectNoHistory() }
+            if !plan.hints.isEmpty {
+                let length = checkpoint?.position ?? (plan.matched ? self.historyLength : 0)
+                if checkpoint != nil || length == 0
+                    || self.copyState(from: self.historySeqId, length: length, to: self.checkpointSeqId),
+                   let end = self.replayTerms(plan.hints, position: length) {
+                    self.evaluationBase = .userDictionary(
+                        serial: ZenzHistorySerial.next(), length: end, source: source, terms: plan.hints
+                    )
+                } else if !self.selectBase(checkpoint: checkpoint, usesLatest: plan.matched) {
+                    // 途中まで進んだ再生の状態は使用しない
+                    return self.selectNoHistory()
+                }
+            }
+        }
+        if case .userDictionary(_, _, _, let terms) = self.evaluationBase {
+            selection.userDictionaryTerms = terms
+        }
+        selection.checkpointID = self.evaluationHistoryKey
+        return selection
+    }
+
+    /// 語を再生する前の評価の土台を選ぶ
+    ///
+    /// - Parameters:
+    ///   - checkpoint: 復元するチェックポイント
+    ///   - usesLatest: チェックポイントを復元しない場合に、最新の訂正履歴を使用するかどうか (falseは履歴なし)
+    private func selectBase(checkpoint: ZenzCorrectionCheckpoints.Entry?, usesLatest: Bool) -> Bool {
+        guard self.clearSequenceOrReset(self.checkpointSeqId) else { return false }
+        if let checkpoint { return self.useCheckpoint(checkpoint) }
+        self.evaluationBase = usesLatest ? .live : .none
+        return true
+    }
+
+    /// チェックポイントの状態を復元して評価の土台にする
+    ///
+    /// 復元できない記録は索引から除く
+    private func useCheckpoint(_ entry: ZenzCorrectionCheckpoints.Entry) -> Bool {
+        guard let store = self.correctionCheckpoints, let state = store.load(entry),
+              self.restoreSequence(state, into: self.checkpointSeqId),
+              self.sequencePosition(self.checkpointSeqId) == entry.position - 1 else {
+            self.correctionCheckpoints?.remove(entry.key)
+            _ = self.clearSequenceOrReset(self.checkpointSeqId)
+            return false
+        }
+        self.evaluationBase = .checkpoint(id: entry.id, length: entry.position)
+        return true
+    }
+
+    private func replayTerms(_ terms: [ZenzaiCheckpointTerm], position: Int) -> Int? {
+        let tokens = terms.flatMap {
+            self.encode(
+                ZenzPromptBuilder.correctionHistoryRecord(reading: $0.reading, surface: $0.surface),
+                addBOS: false, addEOS: true
+            )
+        }
+        let end = position + tokens.count
+        guard !tokens.isEmpty, tokens.count <= Int(self.n_len), end < Int(Int32.max) - Int(self.n_len),
+              self.decodeSequence(tokens, position: position, seqId: self.checkpointSeqId),
+              self.sequencePosition(self.checkpointSeqId) == end - 1 else {
+            return nil
+        }
+        return end
+    }
+
+    /// メモリ上の訂正履歴と索引を捨てる (ファイルは変更しない)
+    func discardCorrectionHistory() {
+        guard self.isRecurrent else { return }
+        self.clearAllSequences()
+        self.correctionCheckpoints?.discardInMemory()
+        self.correctionCheckpoints = nil
+        self.documentScopes = GooseDocumentScopes()
+        self.lostCorrectionHistory = false
+    }
+
+    func consumeLostCorrectionHistory() -> Bool {
+        defer { self.lostCorrectionHistory = false }
+        return self.lostCorrectionHistory
+    }
+
+    /// 選んだ土台を変えずに、訂正履歴を使用しないで推論する
+    func withoutHistory<T>(_ body: () -> T) -> T {
+        let previous = self.historySuspended
+        self.historySuspended = true
+        defer { self.historySuspended = previous }
+        return body()
+    }
+
+    /// 計測有効時に訂正履歴の処理の時間とllama.cppの計測値を回収する
+    private func measureHistoryOperation<T>(_ body: () throws -> T) rethrows -> T {
         let perfStart = ZenzInferencePerf.shared.now()
         defer {
             if perfStart != 0 {
@@ -2003,31 +2357,7 @@ final class ZenzContext {
                 Self.consumeLlamaPerf(on: self.context)
             }
         }
-        guard self.isRecurrent else { return nil }
-        if entry?.id == self.history?.id { return self.history?.id }
-        self.history = nil
-        self.prevInputBySeq[self.evalSeqId] = nil
-        // [Hazkey Community Patch]
-        // 古い訂正履歴から作成した固定接頭辞の状態を捨てる
-        self.stablePrefix = nil
-        _ = self.clearSequence(self.stablePrefixSeqId)
-        guard self.clearSequence(self.evalSeqId) else {
-            // 消せないシーケンスが残ると状態がずれるため、全シーケンスを消す
-            self.clearAllSequences()
-            return nil
-        }
-        guard self.clearSequence(self.historySeqId) else {
-            self.clearAllSequences()
-            return nil
-        }
-        guard let entry, let state = store?.load(entry),
-              self.restoreSequence(state, into: self.historySeqId),
-              self.sequencePosition(self.historySeqId) == entry.position - 1 else {
-            _ = self.clearSequence(self.historySeqId)
-            return nil
-        }
-        self.history = (entry.id, entry.position)
-        return entry.id
+        return try body()
     }
 
     /// シーケンスの状態を全て消す
@@ -2044,6 +2374,29 @@ final class ZenzContext {
         }
     }
 
+    /// シーケンスを消し、消せない場合は全シーケンスと訂正履歴を消す
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private func clearSequenceOrReset(_ seqId: llama_seq_id) -> Bool {
+        if self.clearSequence(seqId) {
+            return true
+        }
+        self.clearAllSequences()
+        return false
+    }
+
+    /// 長さのある状態を空のシーケンスへ複写する
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private func copyState(from source: llama_seq_id, length: Int, to destination: llama_seq_id) -> Bool {
+        guard length > 0 else { return true }
+        let memory = llama_get_memory(self.context)
+        Self.measureMemorySequenceOperation { llama_memory_seq_cp(memory, source, destination, 0, -1) }
+        return self.sequencePosition(destination) == length - 1
+    }
+
     /// 再帰型モデルの全シーケンスと関連する記録を消す
     ///
     /// シーケンスを消せなかった場合の後始末に使用する
@@ -2052,12 +2405,31 @@ final class ZenzContext {
     ///   Nagamochiの訂正履歴 (Linux)
     private func clearAllSequences() {
         let memory = llama_get_memory(self.context)
-        for seqId in [self.evalSeqId, self.inputPredictionSeqId, self.historySeqId, self.correctionStagingSeqId, self.stablePrefixSeqId] {
+        for seqId in [
+            self.evalSeqId, self.inputPredictionSeqId, self.stablePrefixSeqId,
+            self.historySeqId, self.historyStagingSeqId, self.checkpointSeqId,
+        ] {
             _ = Self.measureMemorySequenceOperation { llama_memory_seq_rm(memory, seqId, 0, -1) }
         }
+        self.forgetSequenceStates()
+    }
+
+    /// シーケンスの状態が無くなった後の記録を初期化する
+    ///
+    /// 索引はファイルを残すためにそのままにし、呼び出し側が開き直す
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   Nagamochiの訂正履歴 (Linux)
+    private func forgetSequenceStates() {
         self.prevInputBySeq = [:]
-        self.history = nil
         self.stablePrefix = nil
+        if self.historyLength > 0 {
+            self.lostCorrectionHistory = true
+        }
+        self.historyLength = 0
+        self.liveHistorySerial = ZenzHistorySerial.next()
+        self.checkpointStoreSerial = ZenzHistorySerial.next()
+        self.evaluationBase = .live
     }
 
     /// シーケンスの最後の位置を返す
@@ -2102,7 +2474,7 @@ final class ZenzContext {
     ///   Nagamochiの訂正履歴 (Linux)
     private func snapshotSequence(_ seqId: llama_seq_id) -> Data? {
         let size = llama_state_seq_get_size(self.context, seqId)
-        guard size > 0, size <= NagamochiCorrectionHistory.maxStateSize else { return nil }
+        guard size > 0, size <= NagamochiHistoryDisk.maxStateSize else { return nil }
         var data = Data(count: size)
         let written = data.withUnsafeMutableBytes {
             llama_state_seq_get_data(self.context, $0.bindMemory(to: UInt8.self).baseAddress, size, seqId)

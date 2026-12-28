@@ -215,6 +215,41 @@ final class ZenzaiTests: XCTestCase {
         )
     }
 
+    func testConstrainedRetryRequiresAllCandidatesToFollowThePrefix() {
+        let dictionary = DicdataStore.withDefaultDictionary()
+        let kanaKanji = Kana2Kanji(dicdataStore: dictionary)
+        let state = dictionary.prepareState()
+        var input = ComposingText()
+        input.insertAtCursorPosition("ね。", inputStyle: .direct)
+
+        let noun = CIDData.一般名詞.cid
+        let mid = MIDData.一般.mid
+        let wrong = DicdataElement(word: "値", ruby: "ネ", cid: noun, mid: mid, value: -1, metadata: .isLearned)
+        let right = DicdataElement(word: "ね", ruby: "ネ", cid: noun, mid: mid, value: -20, metadata: .isLearned)
+        let punctuation = DicdataElement(word: "。", ruby: "。", cid: 8, mid: mid, value: -1)
+        // [Hazkey Community Patch]
+        // forkは再探索でもユーザ辞書の語を制約の対象外にするため、学習語のみで確かめる
+        let lattice = Lattice(inputCount: input.input.count, surfaceCount: input.convertTarget.count, rawNodes: [
+            [
+                LatticeNode(data: wrong, range: .surface(from: 0, to: 1)),
+                LatticeNode(data: right, range: .surface(from: 0, to: 1)),
+            ],
+            [LatticeNode(data: punctuation, range: .surface(from: 1, to: 2))],
+        ])
+
+        for nBest in [1, 3] {
+            lattice.resetNodeStates()
+            let result = kanaKanji.kana2lattice_all_with_prefix_constraint(
+                input,
+                N_best: nBest,
+                constraint: .init(Array("ね".utf8), ignoreMemoryAndUserDictionary: true),
+                preprocessedLattice: lattice,
+                dicdataStoreState: state
+            )
+            XCTAssertEqual(result.result.getCandidateData().map(kanaKanji.processClauseCandidate).map(\.text), ["ね。"])
+        }
+    }
+
     func testIncrementalLatticeMatchesFullRebuildForRomanAndAZIKTailRewrites() {
         let dicdataStore = DicdataStore.withDefaultDictionary(preloadDictionary: true)
         let kanaKanji = Kana2Kanji(dicdataStore: dicdataStore)

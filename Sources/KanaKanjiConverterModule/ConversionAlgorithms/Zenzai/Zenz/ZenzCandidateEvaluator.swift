@@ -59,6 +59,9 @@ struct ZenzEvaluationCacheKey: Sendable, Equatable, Hashable {
     var requestRichCandidates: Bool
     var reusesAddressedPrefix: Bool
     var candidateSegments: [CandidateSegment]
+    // [Hazkey Community Patch]
+    // 同じプロンプトでも訂正履歴の土台が異なる評価結果を共有しない
+    var checkpointID: ZenzEvaluationHistoryKey = .none
 }
 
 /// モデル評価結果を少量だけ保持する、スレッドセーフなLRUキャッシュ。
@@ -218,7 +221,8 @@ struct ZenzCandidateEvaluator {
                 prefixConstraint: prefixConstraint,
                 requestRichCandidates: requestRichCandidates,
                 reusesAddressedPrefix: reusesAddressedPrefix,
-                candidateSegments: candidate.data.map { ZenzEvaluationCacheKey.CandidateSegment($0, protection: wordProtection) }
+                candidateSegments: candidate.data.map { ZenzEvaluationCacheKey.CandidateSegment($0, protection: wordProtection) },
+                checkpointID: context.evaluationHistoryKey
             )
         } else {
             nil

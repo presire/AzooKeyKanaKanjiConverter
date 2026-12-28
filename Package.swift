@@ -89,7 +89,7 @@ var targets: [Target] = [
     ),
     .testTarget(
         name: "KanaKanjiConverterModuleTests",
-        dependencies: ["KanaKanjiConverterModule"],
+        dependencies: ["KanaKanjiConverterModule", "CZenzBackend"],
         resources: [
             .copy("DictionaryMock")
         ],
@@ -165,11 +165,21 @@ neuralDependencies.append(.target(name: "ZenzBackend", condition: .when(platform
 //
 // 上流のCZenzBackend (azk_neural_api_v1) はこれらを提供せず、
 // backend.cも旧llama.cpp API (llama_kv_cache_seq_*、flash_attn、use_mmap) に依存するため、現在固定しているllama.cppのリビジョンではビルドできない
-// Linux/Windowsでは、CZenzBackendをビルドせず、従来どおりKanaKanjiConverterModuleからllama.cppへ直接依存する
+// Linux/Windowsでは、backend.cをビルドせず、従来どおりKanaKanjiConverterModuleからllama.cppへ直接依存する
 //
 // NeuralRuntime.swiftは、HazkeyDirectLlamaが定義されている時NeuralTokenの定義のみを残す
+// [Hazkey Community Patch]
+// LinuxでもINT4の圧縮形式のみを扱うCの補助をビルドする (backend.cは含めない)
+targets.append(
+    .target(
+        name: "CZenzBackend",
+        path: "Sources/CZenzBackend",
+        exclude: ["backend.c"],
+        publicHeadersPath: "include"
+    )
+)
 targets.append(.systemLibrary(name: "llama.cpp"))
-neuralDependencies = [.target(name: "llama.cpp", condition: .when(traits: zenzTraits))]
+neuralDependencies = [.target(name: "CZenzBackend"), .target(name: "llama.cpp", condition: .when(traits: zenzTraits))]
 swiftSettings.append(.define("HazkeyDirectLlama"))
 #else
 targets.append(.target(name: "CZenzBackend"))

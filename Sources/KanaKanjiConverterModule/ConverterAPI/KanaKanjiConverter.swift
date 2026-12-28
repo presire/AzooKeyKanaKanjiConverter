@@ -52,7 +52,11 @@ public final class KanaKanjiConverter {
         var lattice: Lattice = .init()
         var completedData: Candidate?
         var zenzaiCache: Kana2Kanji.ZenzaiCache?
-        var nagamochiCheckpointID: UUID?
+        var zenzaiCheckpointID: ZenzEvaluationHistoryKey = .none
+        var zenzaiUserDictionaryTerms: [ZenzaiCheckpointTerm] = []
+        var zenzaiPreferredLearnedTerms: Set<ZenzaiCheckpointTerm> = []
+        /// 下書きに使用した訂正語の辞書の番号 (優先する学習語がある場合のみ意味を持つ)
+        var zenzaiDraftDictionarySerial: UInt64?
         var zenzaiTypoCache: ZenzaiTypoGenerationCache = .init()
         var ngramCache: NGramCache = .init()
         var predictiveInputCache: PredictiveInputCacheEntry?
@@ -125,13 +129,47 @@ public final class KanaKanjiConverter {
     private var activeSessionID = KanaKanjiConverter.defaultSessionID
     /// Zenzaiのためのzenzモデル
     private var zenz: Zenz?
-    /// 開いている訂正履歴 (保存先・モデル・バックエンドの組で再利用する)
+    // [Hazkey Community Patch]
+    /// 訂正履歴を分ける単位 (保存先・モデル・バックエンド) と、モデルを読み込んだデバイス構成
+    private struct NagamochiHistoryTarget: Equatable {
+        var directory: URL
+        var modelURL: URL
+        var deviceConfig: ZenzaiDeviceConfig
+        var backend: ZenzaiBackend
+
+        static func normalized(_ directory: URL) -> URL {
+            URL(fileURLWithPath: directory.standardizedFileURL.path, isDirectory: true)
+        }
+
+        /// デバイス構成の違いは履歴を分けない
+        func sharesHistory(with other: Self) -> Bool {
+            self.directory == other.directory && self.modelURL == other.modelURL && self.backend == other.backend
+        }
+    }
+    // [Hazkey Community Patch]
+    /// 開いている訂正履歴
+    private struct NagamochiHistory {
+        var target: NagamochiHistoryTarget
+        var disk: NagamochiHistoryDisk
+        var model: Zenz
+        var hasUnsavedRecords = false
+    }
+    private var nagamochiHistory: NagamochiHistory?
+    /// 最後に開いた訂正履歴 (保存先かモデルが変わったら履歴の期を進める)
+    private var lastNagamochiTarget: NagamochiHistoryTarget?
+    private var failedNagamochiTargets: [NagamochiHistoryTarget] = []
+    /// 消去に失敗し、消去をやり直すまで使用しない保存先
+    private var blockedNagamochiDirectories: Set<URL> = []
+    private var learnedCorrectionDictionary: (directory: URL, state: DicdataStoreState)?
+    /// 訂正語を学習した状態にした辞書 (serialは作り直すたびに新しい番号)
+    private var checkpointDictionary: (serial: UInt64, terms: Set<ZenzaiCheckpointTerm>, userDictionaryGeneration: UInt64?, state: DicdataStoreState)?
+    private var dynamicUserDictionaryGeneration: UInt64 = 0
+    /// 訂正履歴の期
     ///
-    /// - Note: [Hazkey Community Patch]
-    ///   Linuxのllama.cpp直接経路に対応するため、バックエンドはライブラリのURLではなく識別子で保持する
-    private var nagamochiHistory: (directory: URL, model: URL, backend: String, store: NagamochiCorrectionHistory)?
-    private var nagamochiSearchDictionary: (terms: Set<NagamochiCorrectionTerm>, state: DicdataStoreState)?
-    private var nagamochiMemoizedCheckpointID: UUID?
+    /// 消去、破損からの作り直し、モデルか保存先の切替で進み、通常の記録では進まない
+    public private(set) var zenzaiCorrectionHistoryGeneration: UInt64 = 0
+    /// 直前のZenzai変換の訂正履歴の検索結果 (検索しなかった場合はnil)
+    public private(set) var lastZenzaiCheckpointLookup: ZenzaiCheckpointLookup?
     /// 完全な入力・文脈・制約をキーにする純粋なメモ化結果。
     /// compositionではなく、このConverterインスタンスの寿命に紐づける。
     var zenzaiMemoizationCache = ZenzaiMemoizationCache()
@@ -231,151 +269,352 @@ public final class KanaKanjiConverter {
     }
 
     /// Releases the converter's native inference context before the host exits.
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   共有キャッシュのモデルも手放すため、同じパスのファイルを差し替えた後の再読込にも使用する
     public func releaseZenzaiResources() {
+        // [Hazkey Community Patch]
+        self.closeNagamochiHistory()
         self.zenz = nil
-        self.nagamochiMemoizedCheckpointID = nil
+        SharedZenzCache.shared.removeAll()
+        #if Zenzai || ZenzaiCPU
+        SharedZenzModelCache.shared.removeAll()
+        #endif
         self.purgeZenzaiMemoizationCache()
-        self.invalidatePredictiveInputCache()
+        self.invalidateModelDependentCaches()
     }
 
-    /// Records an explicitly corrected candidate. Pass the corrected span if the
-    /// app supports partial commits. The displaced candidate is optional and
-    /// identifies changed words that can also find this checkpoint.
-    @discardableResult
-    public func recordNagamochiCorrection(
-        _ candidate: Candidate, replacing previousCandidate: Candidate? = nil, options: ConvertRequestOptions
-    ) throws -> Bool {
-        // [Hazkey Community Patch]
-        // Zenzaiが無効な場合はモデルを読み込まない
-        // Linuxは通常のZenzai経路で再帰型モデルを使用するため、読み込んだモデルで再帰型かどうかを判定する
-        guard options.zenzaiMode.enabled, options.learningType.needUpdateMemory, candidate.isLearningTarget,
-              previousCandidate?.text != candidate.text,
-              options.zenzaiMode.correctionHistoryDirectory != nil,
-              let term = NagamochiCorrectionTerm(reading: candidate.data.map(\.ruby).joined(), surface: candidate.text),
-              let model = self.getModel(modelURL: options.zenzaiMode.weightURL, deviceConfig: options.zenzaiMode.deviceConfig, backend: options.zenzaiMode.backend),
-              options.zenzaiMode.backend.isRecurrent || model.isRecurrent,
-              let store = try self.correctionHistory(for: options.zenzaiMode, isRecurrent: model.isRecurrent) else { return false }
-        let context = NagamochiCorrectionHistory.Context(options.zenzaiMode.versionDependentMode)
-        let previous = store.previous(term: term, context: context)
-        guard let checkpoint = model.makeCorrectionCheckpoint(term: term, previous: previous, store: store) else { return false }
-        let aliases: [NagamochiCorrectionTerm] = previousCandidate.map { previous in
-            let unchanged = Set(previous.data.compactMap { NagamochiCorrectionTerm(reading: $0.ruby, surface: $0.word) })
-            return candidate.data.filter(DicdataStore.needWValueMemory).compactMap {
-                NagamochiCorrectionTerm(reading: $0.ruby, surface: $0.word)
-            }.filter { $0 != term && !unchanged.contains($0) }
-        } ?? []
-        try store.store(term: term, aliases: aliases, context: context, state: checkpoint.state, position: checkpoint.position)
-        return true
-    }
-
-    /// Removes the persisted Nagamochi history for the weights and backend in mode.
-    public func resetNagamochiCorrectionHistory(_ mode: ConvertRequestOptions.ZenzaiMode) throws {
-        // [Hazkey Community Patch]
-        // 指定したモデルを再帰型として読み込み済みなら、Linuxのllama.cpp直接経路の履歴も消す
-        let isRecurrent = self.zenz.map { $0.resourceURL == mode.weightURL && $0.isRecurrent } ?? false
-        guard let store = try self.correctionHistory(for: mode, isRecurrent: isRecurrent) else { return }
-        try store.clear()
-        _ = self.zenz?.selectCorrectionCheckpoint(nil)
-        self.nagamochiMemoizedCheckpointID = nil
-        self.purgeZenzaiMemoizationCache()
-    }
-
-    /// 訂正履歴の保存先を開く
-    ///
-    /// 上流のNagamochiバックエンドはライブラリの指紋で、Linuxのllama.cpp直接経路は状態形式の識別子でバックエンドを区別する
-    ///
-    /// - Parameters:
-    ///   - mode: Zenzaiの設定 (保存先とモデルを含む)
-    ///   - isRecurrent: 読み込んだモデルが再帰型かどうか
-    /// - Returns: 訂正履歴 (保存先が無い場合と再帰型でない場合はnil)
-    ///
-    /// - Note: [Hazkey Community Patch]
-    ///   Linuxのllama.cpp直接経路に対応
-    private func correctionHistory(for mode: ConvertRequestOptions.ZenzaiMode, isRecurrent: Bool) throws -> NagamochiCorrectionHistory? {
-        guard let directory = mode.correctionHistoryDirectory else { return nil }
-        let backend: String
-        if case let .nagamochi(library) = mode.backend {
-            backend = "library:" + library.path
-        } else if isRecurrent {
-            backend = "id:" + NagamochiCorrectionHistory.llamaStateBackendID
-        } else {
-            return nil
-        }
-        if let cached = self.nagamochiHistory,
-           cached.directory == directory, cached.model == mode.weightURL, cached.backend == backend {
-            cached.store.refresh()
-            return cached.store
-        }
-        let store: NagamochiCorrectionHistory
-        if case let .nagamochi(library) = mode.backend {
-            store = try NagamochiCorrectionHistory(root: directory, model: mode.weightURL, library: library)
-        } else {
-            store = try NagamochiCorrectionHistory(
-                root: directory, model: mode.weightURL, backendID: NagamochiCorrectionHistory.llamaStateBackendID
-            )
-        }
-        self.nagamochiHistory = (directory, mode.weightURL, backend, store)
-        return store
-    }
-
-    /// 訂正履歴に関するキャッシュを全て捨てる
-    ///
-    /// 保存先の訂正履歴を外部で消したあとに呼ぶと、次の変換で保存先から読み直す
-    ///
-    /// - Note: [Hazkey Community Patch]
-    ///   学習データの削除と連動させるために追加
-    public func discardNagamochiCorrectionHistoryCache() {
-        self.nagamochiHistory = nil
-        self.nagamochiSearchDictionary = nil
-        self.nagamochiMemoizedCheckpointID = nil
-        _ = self.zenz?.selectCorrectionCheckpoint(nil)
-        self.purgeZenzaiMemoizationCache()
-        // 消した記録の状態で評価した候補を再利用しないため、記録を使用した変換のキャッシュは履歴が変わったものとして扱う
+    // [Hazkey Community Patch]
+    /// 前のモデルで評価した制約と予測候補を全セッションから捨て、固定した段のみを残す
+    private func invalidateModelDependentCaches() {
         self.sessions = self.sessions.mapValues { state in
-            guard state.nagamochiCheckpointID != nil else { return state }
             var next = state
-            next.zenzaiCache = state.zenzaiCache?.forDifferentHistory()
-            next.nagamochiCheckpointID = nil
+            next.zenzaiTypoCache.invalidateForModelChange()
+            next.zenzaiCache = state.zenzaiCache?.keepingOnlyAcceptedPrefix()
+            next.zenzaiCheckpointID = .none
+            next.zenzaiUserDictionaryTerms = []
+            next.zenzaiPreferredLearnedTerms = []
+            next.predictiveInputCache = nil
+            next.stablePredictionCandidateCache = nil
             return next
         }
     }
 
-    /// 指定した語を含む訂正履歴を保存先から消す
-    ///
-    /// 保存先の全てのモデル・バックエンドの訂正履歴を調べ、記録した訂正または別名の読みと表記が一致する記録を消す
-    ///
-    /// 1件以上消した場合は訂正履歴のキャッシュも捨てる
+    // MARK: - Nagamochiの訂正履歴
+
+    /// 訂正履歴へ記録する確定
+    public enum ZenzaiHistoryRecord: Sendable {
+        /// 通常の確定 (履歴の状態へは積まず、同時に渡した訂正の文書のまとまりの照合に使用する)
+        case confirmation(surface: String)
+        case correction(reading: String, surface: String)
+    }
+
+    // [Hazkey Community Patch]
+    /// 訂正を順に訂正履歴へ記録する
     ///
     /// - Parameters:
-    ///   - terms: 消す語の読みと表記 (読みはカタカナへ正規化して比べる)
-    ///   - directory: 訂正履歴の保存先 (学習データのディレクトリ)
-    /// - Returns: 消した記録の件数
-    /// - Throws: 訂正履歴を書き換えられなかった場合 (残りの保存先も処理してから最初のエラーを投げる)
-    ///
-    /// - Note: [Hazkey Community Patch]
-    ///   学習データの削除と連動させるために追加
+    ///   - records: 確定した内容
+    ///   - options: 確定した時の変換の設定
+    ///   - correctionTerms: recordsの添字ごとの、訂正で変わった語 (訂正以外の添字は使用しない)
+    /// - Returns: 記録した場合はtrue (訂正が無い場合、Zenzaiの無効、訂正履歴を使用しない設定、再帰型でないモデル、学習を更新しない設定ではfalse)
+    /// - Throws: 訂正履歴の準備か保存に失敗した場合
     @discardableResult
-    public func forgetNagamochiCorrections(_ terms: [(reading: String, surface: String)], directory: URL) throws -> Int {
-        let targets = Set(terms.map { (NagamochiCorrectionTerm.normalize($0.reading), $0.surface) }.map { "\($0.0)\u{0}\($0.1)" })
-        guard !targets.isEmpty else { return 0 }
-        var removed = 0
-        var firstError: (any Error)?
-        for historyDirectory in NagamochiCorrectionHistory.storedDirectories(root: directory) {
-            do {
-                removed += try NagamochiCorrectionHistory(directory: historyDirectory).forget {
-                    targets.contains("\($0.reading)\u{0}\($0.surface)")
-                }
-            } catch {
-                firstError = firstError ?? error
+    public func recordNagamochiHistory(
+        _ records: [ZenzaiHistoryRecord],
+        options: ConvertRequestOptions,
+        correctionTerms: [Int: [ZenzaiCheckpointTerm]] = [:]
+    ) throws -> Bool {
+        let mode = options.zenzaiMode
+        guard !records.isEmpty, mode.enabled, options.learningType.needUpdateMemory,
+              var context = mode.checkpointContext,
+              let model = self.getModel(modelURL: mode.weightURL, deviceConfig: mode.deviceConfig, backend: mode.backend),
+              let history = try self.prepareNagamochiHistory(for: mode, model: model) else {
+            return false
+        }
+        let termsByRecord = correctionTerms.filter { index, _ in
+            guard records.indices.contains(index), case .correction = records[index] else { return false }
+            return true
+        }
+        context.correctionTerms = termsByRecord
+        let recorded = try model.recordHistory(records, checkpointContext: context)
+        if self.recoverLostNagamochiHistory() || !recorded {
+            return false
+        }
+        self.learnZenzaiCorrections(records, aliases: termsByRecord.values.flatMap { $0 }, directory: history.disk.learnedCorrectionDirectory)
+        self.nagamochiHistory?.hasUnsavedRecords = true
+        try self.saveNagamochiHistory()
+        return true
+    }
+
+    // [Hazkey Community Patch]
+    /// 明示的に訂正した候補を記録する
+    ///
+    /// 部分確定では訂正した範囲の候補を渡す
+    ///
+    /// - Parameters:
+    ///   - candidate: 確定した候補
+    ///   - previousCandidate: 置き換えた候補 (変わった語を検索キーにする)
+    ///   - options: 確定した時の変換の設定
+    /// - Returns: 記録した場合はtrue
+    /// - Throws: 訂正履歴の準備か保存に失敗した場合
+    @discardableResult
+    public func recordNagamochiCorrection(
+        _ candidate: Candidate, replacing previousCandidate: Candidate? = nil, options: ConvertRequestOptions
+    ) throws -> Bool {
+        let reading = candidate.data.map(\.ruby).joined()
+        guard candidate.isLearningTarget, !reading.isEmpty, previousCandidate?.text != candidate.text else { return false }
+        let previousTerms = Set(previousCandidate.map { ZenzaiCheckpointTerm.fromConfirmedCandidate($0, includeWords: true) } ?? [])
+        let terms = ZenzaiCheckpointTerm.fromConfirmedCandidate(candidate, includeWords: true).filter { !previousTerms.contains($0) }
+        return try self.recordNagamochiHistory(
+            [.correction(reading: reading, surface: candidate.text)],
+            options: options,
+            correctionTerms: [0: terms]
+        )
+    }
+
+    // [Hazkey Community Patch]
+    /// 確定した候補のうち、ユーザ辞書の語でまだチェックポイントが無いものを返す
+    public func unlearnedZenzaiUserDictionaryTerms(in candidate: Candidate) -> [ZenzaiCheckpointTerm] {
+        guard candidate.isLearningTarget, let model = self.nagamochiHistory?.model,
+              candidate.data.map(\.word).joined() == candidate.text else { return [] }
+        let active = Set(self.currentSessionState.zenzaiUserDictionaryTerms)
+        let learned = model.checkpointTerms()
+        var seen = Set<ZenzaiCheckpointTerm>()
+        return candidate.data.compactMap { item in
+            let term = ZenzaiCheckpointTerm(reading: item.ruby, surface: item.word)
+            guard term.canUseAsDictionaryHistory, !learned.contains(term), seen.insert(term).inserted,
+                  active.contains(term) || (item.metadata.contains(.isFromUserDictionary)
+                    && self.converter.dicdataStore.containsUserDictionaryTerm(term, state: self.dicdataStoreState))
+            else { return nil }
+            return term
+        }
+    }
+
+    // [Hazkey Community Patch]
+    /// 未保存の訂正履歴を保存する
+    ///
+    /// - Throws: 保存に失敗した場合
+    public func flushNagamochiHistory() throws {
+        try self.saveNagamochiHistory()
+    }
+
+    /// 開いている訂正履歴の状態の複製 (テストでの比較用)
+    var nagamochiHistorySnapshot: Data? {
+        self.nagamochiHistory?.model.snapshotCorrectionHistory()
+    }
+
+    // [Hazkey Community Patch]
+    /// 保存せずに、メモリ上の訂正履歴を全て捨てる
+    public func discardNagamochiHistory() {
+        self.nagamochiHistory?.model.discardCorrectionHistory()
+        self.zenz?.discardCorrectionHistory()
+        self.nagamochiHistory = nil
+        self.learnedCorrectionDictionary = nil
+        self.checkpointDictionary = nil
+        self.purgeZenzaiMemoizationCache()
+        self.sessions = self.sessions.mapValues { state in
+            guard state.zenzaiCheckpointID != .none || !state.zenzaiUserDictionaryTerms.isEmpty
+                    || !state.zenzaiPreferredLearnedTerms.isEmpty else { return state }
+            var next = state
+            next.zenzaiCache = state.zenzaiPreferredLearnedTerms.isEmpty
+                ? state.zenzaiCache?.forDifferentHistory()
+                : state.zenzaiCache?.keepingOnlyAcceptedPrefix()
+            next.zenzaiCheckpointID = .none
+            next.zenzaiUserDictionaryTerms = []
+            next.zenzaiPreferredLearnedTerms = []
+            next.stablePredictionCandidateCache = nil
+            return next
+        }
+    }
+
+    // [Hazkey Community Patch]
+    /// 学習の保存先にある全モデルの訂正履歴を消す
+    ///
+    /// 開いている履歴がこの保存先の場合は、保存せずにメモリ上の状態を捨ててから消す
+    ///
+    /// - Parameter directory: 学習の保存先
+    /// - Throws: 消せなかった場合 (消去をやり直すまでこの保存先を使用しない)
+    public func forgetNagamochiHistory(directory: URL) throws {
+        let root = NagamochiHistoryTarget.normalized(directory)
+        if self.nagamochiHistory?.target.directory == root {
+            self.discardNagamochiHistory()
+        }
+        self.zenzaiCorrectionHistoryGeneration &+= 1
+        self.failedNagamochiTargets.removeAll { $0.directory == root }
+        do {
+            try NagamochiHistoryDisk.erase(root: root)
+        } catch {
+            self.blockedNagamochiDirectories.insert(root)
+            throw error
+        }
+        self.blockedNagamochiDirectories.remove(root)
+    }
+
+    // [Hazkey Community Patch]
+    /// 旧形式の訂正履歴と、中断した消去の残りを消す
+    ///
+    /// - Parameter directory: 学習の保存先
+    /// - Throws: 消せなかった場合
+    public static func cleanUpNagamochiLeftovers(directory: URL) throws {
+        try NagamochiHistoryDisk.cleanUpLeftovers(root: NagamochiHistoryTarget.normalized(directory))
+    }
+
+    // [Hazkey Community Patch]
+    /// 読み込んだモデルが再帰型なら、保存先の訂正履歴を開いてモデルへ復元する
+    ///
+    /// 失敗は保存先とモデルと構成ごとに覚え、設定の更新かモデルの読み直しまで再試行しない
+    ///
+    /// - Returns: 訂正履歴 (保存先の未指定、再帰型でないモデル、準備に失敗済みの場合はnil)
+    /// - Throws: 保存先を開けない場合や、失敗した消去をやり直せない場合
+    private func prepareNagamochiHistory(for mode: ConvertRequestOptions.ZenzaiMode, model: Zenz) throws -> NagamochiHistory? {
+        guard model.isRecurrent, let directory = mode.correctionHistoryDirectory else { return nil }
+        let target = NagamochiHistoryTarget(
+            directory: NagamochiHistoryTarget.normalized(directory),
+            modelURL: mode.weightURL,
+            deviceConfig: mode.deviceConfig,
+            backend: mode.backend
+        )
+        if let history = self.nagamochiHistory {
+            if history.target == target, history.model === model {
+                self.recoverLostNagamochiHistory()
+                return self.nagamochiHistory
             }
+            self.closeNagamochiHistory()
         }
-        if removed > 0 {
-            self.discardNagamochiCorrectionHistoryCache()
+        guard !self.failedNagamochiTargets.contains(target) else { return nil }
+        do {
+            if self.blockedNagamochiDirectories.contains(target.directory) {
+                try NagamochiHistoryDisk.erase(root: target.directory)
+                self.blockedNagamochiDirectories.remove(target.directory)
+            }
+            let backendID = switch target.backend {
+            case .zenz: NagamochiHistoryDisk.llamaStateBackendID
+            case .nagamochi(let library): try NagamochiHistoryDisk.fingerprint(file: library)
+            }
+            let disk = try NagamochiHistoryDisk(root: target.directory, model: target.modelURL, backendID: backendID)
+            guard model.modelFileIdentity == NagamochiHistoryDisk.FileIdentity(target.modelURL) else {
+                throw NagamochiHistoryDisk.HistoryError.modelReplaced(target.modelURL)
+            }
+            if let last = self.lastNagamochiTarget, !last.sharesHistory(with: target) {
+                self.zenzaiCorrectionHistoryGeneration &+= 1
+            }
+            self.lastNagamochiTarget = target
+            try self.loadNagamochiHistory(disk, into: model)
+            self.nagamochiHistory = NagamochiHistory(target: target, disk: disk, model: model)
+        } catch {
+            self.failedNagamochiTargets.append(target)
+            model.discardCorrectionHistory()
+            NSLog("Could not prepare the Nagamochi correction history: %@", error.localizedDescription)
+            throw error
         }
-        if let firstError {
-            throw firstError
+        return self.nagamochiHistory
+    }
+
+    // [Hazkey Community Patch]
+    /// 保存した状態とチェックポイントの索引を読み込み、モデルの訂正履歴を置き換える
+    private func loadNagamochiHistory(_ disk: NagamochiHistoryDisk, into model: Zenz) throws {
+        // 共有のモデルに残った別の保存先の履歴を使用しない
+        model.discardCorrectionHistory()
+        let restored = switch disk.restore() {
+        case .none: true
+        case .corrupted: false
+        case .state(let snapshot): model.restoreCorrectionHistory(snapshot)
         }
-        return removed
+        if !restored {
+            NSLog("The saved Nagamochi correction history could not be restored; starting with an empty history")
+            model.discardCorrectionHistory()
+            try disk.discardModelDirectory()
+            self.zenzaiCorrectionHistoryGeneration &+= 1
+        }
+        if try !model.configureCorrectionCheckpoints(directoryURL: disk.checkpointDirectory, compressesStates: true) {
+            NSLog("Could not configure the Nagamochi correction checkpoints")
+        }
+    }
+
+    // [Hazkey Community Patch]
+    /// モデルが状態の異常で訂正履歴を失った場合は、保存した状態と索引を読み直す
+    ///
+    /// - Returns: 失っていた場合はtrue
+    @discardableResult
+    private func recoverLostNagamochiHistory() -> Bool {
+        guard let history = self.nagamochiHistory, history.model.consumeLostCorrectionHistory() else { return false }
+        do {
+            try self.loadNagamochiHistory(history.disk, into: history.model)
+            self.nagamochiHistory?.hasUnsavedRecords = false
+        } catch {
+            NSLog("Could not reload the Nagamochi correction history: %@", error.localizedDescription)
+            history.model.discardCorrectionHistory()
+            self.failedNagamochiTargets.append(history.target)
+            self.nagamochiHistory = nil
+        }
+        return true
+    }
+
+    // [Hazkey Community Patch]
+    /// 状態、チェックポイントの索引、訂正語の辞書の順に保存し、失敗した時点で残りを書かない
+    ///
+    /// 失敗した場合も記録した訂正はメモリに残して変換に使用し、次の保存でやり直す
+    private func saveNagamochiHistory() throws {
+        self.recoverLostNagamochiHistory()
+        guard let history = self.nagamochiHistory else { return }
+        if history.hasUnsavedRecords {
+            guard let snapshot = history.model.snapshotCorrectionHistory() else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try history.disk.save(snapshot)
+        }
+        try history.model.flushCorrectionCheckpoints(includeNewScopes: true)
+        try self.learnedCorrectionDictionary?.state.saveMemory()
+        self.nagamochiHistory?.hasUnsavedRecords = false
+    }
+
+    // [Hazkey Community Patch]
+    /// 保存した後、開いている訂正履歴をメモリから捨てる
+    private func closeNagamochiHistory() {
+        guard self.nagamochiHistory != nil else { return }
+        do {
+            try self.saveNagamochiHistory()
+        } catch {
+            NSLog("Could not save the Nagamochi correction history: %@", error.localizedDescription)
+        }
+        self.nagamochiHistory?.model.discardCorrectionHistory()
+        self.nagamochiHistory = nil
+        self.learnedCorrectionDictionary = nil
+        self.checkpointDictionary = nil
+    }
+
+    private func learnedCorrectionState(directory: URL) -> DicdataStoreState {
+        if let cached = self.learnedCorrectionDictionary, cached.directory == directory {
+            return cached.state
+        }
+        let state = self.converter.dicdataStore.prepareState()
+        state.updateLearningConfig(.init(learningType: .inputAndOutput, maxMemoryCount: 65536, memoryURL: directory))
+        self.learnedCorrectionDictionary = (directory, state)
+        return state
+    }
+
+    private func learnZenzaiCorrections(_ records: [ZenzaiHistoryRecord], aliases: [ZenzaiCheckpointTerm], directory: URL) {
+        let corrections = records.compactMap { record -> ZenzaiCheckpointTerm? in
+            guard case .correction(let reading, let surface) = record else { return nil }
+            return ZenzaiCheckpointTerm(reading: reading, surface: surface)
+        }
+        var seen: Set<ZenzaiCheckpointTerm> = []
+        let terms = (corrections + aliases).filter { $0.canUseAsDictionaryHistory && seen.insert($0).inserted }
+        guard !terms.isEmpty else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            NSLog("Could not open the Nagamochi learned correction dictionary: %@", error.localizedDescription)
+            return
+        }
+        let state = self.learnedCorrectionState(directory: directory)
+        for term in terms {
+            state.learningMemoryManager.update(data: [
+                DicdataElement(word: term.surface, ruby: term.reading, cid: CIDData.一般名詞.cid,
+                               mid: MIDData.一般.mid, value: -8)
+            ])
+        }
     }
 
     private func getZenzaiPersonalization(mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode?) -> (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)? {
@@ -512,12 +751,18 @@ public final class KanaKanjiConverter {
         } else {
             do {
                 self.zenz = try Zenz.shared(resourceURL: modelURL, deviceConfig: deviceConfig, backend: backend)
-                self.purgeZenzaiMemoizationCache()
-                self.sessions = self.sessions.mapValues { state in
-                    let next = state
-                    next.zenzaiTypoCache.invalidateForModelChange()
-                    return next
+                // [Hazkey Community Patch]
+                // 置き換えたモデルの訂正履歴は保存してから閉じ、準備の失敗の記録を忘れる
+                if let history = self.nagamochiHistory, history.model !== self.zenz {
+                    if history.target.modelURL != modelURL || history.target.backend != backend {
+                        self.zenzaiCorrectionHistoryGeneration &+= 1
+                        self.lastNagamochiTarget = nil
+                    }
+                    self.closeNagamochiHistory()
                 }
+                self.failedNagamochiTargets = []
+                self.purgeZenzaiMemoizationCache()
+                self.invalidateModelDependentCaches()
                 self.zenzStatus = "load \(modelURL.absoluteString)"
                 if start != 0 {
                     let elapsed = perf.elapsed(since: start)
@@ -687,16 +932,24 @@ public final class KanaKanjiConverter {
         let hadEntries = !self.dicdataStoreState.dynamicUserDictionary.isEmpty
             || !self.dicdataStoreState.dynamicUserShortcuts.isEmpty
         self.dicdataStoreState.importDynamicUserDictionary(dicdata, shortcuts: shortcuts)
+        self.dynamicUserDictionaryGeneration &+= 1
         if hadEntries || !dicdata.isEmpty || !shortcuts.isEmpty {
             self.invalidateDictionaryDependentCaches()
         }
     }
 
     public func updateUserDictionaryURL(_ newURL: URL, forceReload: Bool = false) {
+        // [Hazkey Community Patch]
+        // 訂正語の検索用の辞書は前のユーザ辞書の内容を持つため作り直す
+        if forceReload || newURL != self.dicdataStoreState.userDictionaryURL {
+            self.checkpointDictionary = nil
+        }
         self.dicdataStoreState.updateUserDictionaryURL(newURL, forceReload: forceReload)
     }
 
     public func updateLearningConfig(_ newConfig: LearningConfig) {
+        // [Hazkey Community Patch]
+        self.failedNagamochiTargets = []
         self.dicdataStoreState.updateLearningConfig(newConfig)
     }
 
@@ -760,6 +1013,8 @@ public final class KanaKanjiConverter {
             next.lattice = .init()
             next.completedData = nil
             next.zenzaiCache = next.zenzaiCache?.keepingOnlyAcceptedPrefix()
+            next.zenzaiUserDictionaryTerms = []
+            next.zenzaiPreferredLearnedTerms = []
             next.stablePredictionCandidateCache = nil
             return next
         }
@@ -914,6 +1169,14 @@ public final class KanaKanjiConverter {
     /// - Throws: 学習データの保存に失敗した場合
     /// - Note: [Hazkey Community Patch]
     public func commitUpdateLearningData() throws {
+        // 訂正履歴の保存の失敗は通常の学習の保存を妨げない
+        if self.nagamochiHistory?.hasUnsavedRecords == true {
+            do {
+                try self.saveNagamochiHistory()
+            } catch {
+                NSLog("Could not save the Nagamochi correction history: %@", error.localizedDescription)
+            }
+        }
         try self.dicdataStoreState.saveMemory()
     }
 
@@ -1798,10 +2061,133 @@ public final class KanaKanjiConverter {
         return ConversionResult(mainResults: result, predictionResults: predictionResults, englishPredictionResults: englishPredictionResults, firstClauseResults: firstClauseResults)
     }
 
-    private func matchingNagamochiTerms(
-        _ store: NagamochiCorrectionHistory, input: ComposingText
-    ) -> Set<NagamochiCorrectionTerm> {
-        // [Hazkey Community Patch]
+    // [Hazkey Community Patch]
+    /// 読みに含まれる訂正済みの語とユーザ辞書の語を、辞書の変換の1位から取り出す
+    ///
+    /// 読みに対象が無い打鍵では辞書を引かない
+    ///
+    /// - Returns: 訂正済みの語 (チェックポイントの検索キー) と、状態へ再生するユーザ辞書の語
+    private func historyTerms(
+        for input: ComposingText,
+        model: Zenz,
+        searchCheckpoints: Bool,
+        useUserDictionary: Bool
+    ) -> (learned: Set<ZenzaiCheckpointTerm>, userDictionary: [ZenzaiCheckpointTerm]) {
+        guard searchCheckpoints || useUserDictionary else { return ([], []) }
+        let terms = searchCheckpoints ? model.checkpointTerms() : []
+        let composing = input.isAtEndIndex ? input : input.prefixToCursorPosition()
+        let reading = ZenzCorrectionCheckpoints.normalizedReading(composing.convertTarget)
+        let dictionary = self.converter.dicdataStore
+        let hasLearnedMatch = terms.contains { reading.contains($0.reading) }
+        let hasUserMatch = useUserDictionary && dictionary.mayMatchUserDictionary(in: reading, state: self.dicdataStoreState)
+        guard hasLearnedMatch || hasUserMatch else { return ([], []) }
+        let state = hasLearnedMatch ? self.checkpointDictionaryState(for: terms) : self.dicdataStoreState
+        let result = self.converter.kana2lattice_all(composing, N_best: 1, needTypoCorrection: false, dicdataStoreState: state)
+        let candidates = result.result.getCandidateData().map(self.converter.processClauseCandidate)
+        guard let best = candidates.max(by: { $0.value < $1.value }) else { return ([], []) }
+        var learned: Set<ZenzaiCheckpointTerm> = []
+        var userDictionary: [ZenzaiCheckpointTerm] = []
+        var seen: Set<ZenzaiCheckpointTerm> = []
+        let termsByReading = Dictionary(grouping: terms, by: \.reading)
+        for item in best.data {
+            let term = ZenzaiCheckpointTerm(reading: item.ruby, surface: item.word)
+            if terms.contains(term) {
+                learned.insert(term)
+            } else if hasUserMatch, item.metadata.contains(.isFromUserDictionary), term.canUseAsDictionaryHistory,
+                      seen.insert(term).inserted {
+                learned.formUnion(termsByReading[term.reading] ?? [])
+                userDictionary.append(term)
+            }
+        }
+        return (learned, userDictionary)
+    }
+
+    // [Hazkey Community Patch]
+    /// 訂正済みの語を学習した状態にした、検索と下書き用の辞書の状態を返す
+    private func checkpointDictionaryState(for terms: Set<ZenzaiCheckpointTerm>) -> DicdataStoreState {
+        let dictionary = self.converter.dicdataStore
+        let main = self.dicdataStoreState
+        let state: DicdataStoreState
+        let serial: UInt64
+        var importedGeneration: UInt64?
+        if let cached = self.checkpointDictionary, cached.terms == terms {
+            state = cached.state
+            serial = cached.serial
+            importedGeneration = cached.userDictionaryGeneration
+        } else {
+            state = dictionary.prepareState()
+            serial = ZenzHistorySerial.next()
+            state.updateLearningConfig(.init(learningType: .inputAndOutput))
+            for term in terms.sorted(by: { ($0.reading, $0.surface) < ($1.reading, $1.surface) }) {
+                guard let first = term.reading.first else { continue }
+                let key = String(first)
+                let ids = term.reading.map(dictionary.character2charId)
+                let indices = dictionary.perfectMatchingSearch(query: key, charIDs: ids, state: main)
+                let words = dictionary.getDicdataFromLoudstxt3(identifier: key, indices: indices, state: main)
+                let entry = words.filter { $0.word == term.surface && $0.ruby == term.reading && DicdataStore.needWValueMemory($0) }
+                    .max(by: { $0.value() < $1.value() })
+                    ?? DicdataElement(word: term.surface, ruby: term.reading, cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -8)
+                state.learningMemoryManager.update(data: [entry])
+            }
+        }
+        if let url = main.userDictionaryURL {
+            state.updateUserDictionaryURL(url, forceReload: false)
+        }
+        if importedGeneration != self.dynamicUserDictionaryGeneration {
+            state.importDynamicUserDictionary(main.dynamicUserDictionary, shortcuts: main.dynamicUserShortcuts)
+        }
+        state.updateKeyboardLanguage(main.keyboardLanguage)
+        dictionary.copySupplementalDictionaryEnabled(from: main, to: state)
+        self.checkpointDictionary = (serial, terms, self.dynamicUserDictionaryGeneration, state)
+        return state
+    }
+
+    // [Hazkey Community Patch]
+    /// 訂正語の辞書から、読みに含まれる過去の訂正を取り出す
+    private func learnedCorrectionHints(for input: ComposingText, directory: URL) -> [ZenzaiCheckpointTerm] {
+        let composing = input.isAtEndIndex ? input : input.prefixToCursorPosition()
+        let reading = ZenzCorrectionCheckpoints.normalizedReading(composing.convertTarget)
+        let dictionary = self.converter.dicdataStore
+        let state = self.learnedCorrectionState(directory: directory)
+        guard dictionary.mayMatchLearningMemory(in: reading, state: state) else { return [] }
+        state.updateKeyboardLanguage(self.dicdataStoreState.keyboardLanguage)
+        dictionary.copySupplementalDictionaryEnabled(from: self.dicdataStoreState, to: state)
+        let result = self.converter.kana2lattice_all(composing, N_best: 1, needTypoCorrection: false, dicdataStoreState: state)
+        let candidates = result.result.getCandidateData().map(self.converter.processClauseCandidate)
+        guard let best = candidates.max(by: { $0.value < $1.value }) else { return [] }
+        var seen: Set<ZenzaiCheckpointTerm> = []
+        return best.data.compactMap { item in
+            let term = ZenzaiCheckpointTerm(reading: item.ruby, surface: item.word)
+            guard item.metadata.contains(.isLearned), term.canUseAsDictionaryHistory, seen.insert(term).inserted else { return nil }
+            return term
+        }
+    }
+
+    // [Hazkey Community Patch]
+    /// 今回のZenzai変換で使用する訂正履歴の土台を選ぶ
+    ///
+    /// 訂正履歴を使用しない要求と、再帰型でないモデルでは何も作らない
+    private func selectNagamochiHistory(
+        for inputData: ComposingText,
+        model: Zenz,
+        zenzaiMode: ConvertRequestOptions.ZenzaiMode,
+        useCorrectionHistory: Bool,
+        defersEvaluation: Bool
+    ) -> (selection: ZenzHistorySelection, lookup: ZenzaiCheckpointLookup?) {
+        guard useCorrectionHistory,
+              (try? self.prepareNagamochiHistory(for: zenzaiMode, model: model)) != nil,
+              let history = self.nagamochiHistory else {
+            return (model.selectNoHistory(), nil)
+        }
+        // 未確定の入力がある間は評価を先送りするため、前回の土台のままにする
+        if defersEvaluation {
+            let session = self.currentSessionState
+            return (ZenzHistorySelection(
+                checkpointID: session.zenzaiCheckpointID,
+                userDictionaryTerms: session.zenzaiUserDictionaryTerms,
+                preferredLearnedTerms: session.zenzaiPreferredLearnedTerms
+            ), nil)
+        }
         // Nagamochiの訂正語照合の時間を記録する
         let perf = ZenzInferencePerf.shared
         let start = perf.now()
@@ -1811,37 +2197,36 @@ public final class KanaKanjiConverter {
                 perf.count { $0.nagamochiTermsNanoseconds &+= elapsed }
             }
         }
-        let composing = input.isAtEndIndex ? input : input.prefixToCursorPosition()
-        let reading = NagamochiCorrectionTerm.normalize(composing.convertTarget)
-        let terms = store.terms
-        // Avoid a second dictionary conversion on ordinary keystrokes.
-        guard terms.contains(where: { reading.contains($0.reading) }) else { return [] }
-        let dictionary = self.converter.dicdataStore
-        let state: DicdataStoreState
-        if let cached = self.nagamochiSearchDictionary, cached.terms == terms {
-            state = cached.state
-        } else {
-            state = dictionary.prepareState()
-            state.updateLearningConfig(.init(learningType: .inputAndOutput))
-            for term in terms.sorted(by: { ($0.reading, $0.surface) < ($1.reading, $1.surface) }) {
-                guard let first = term.reading.first else { continue }
-                let key = String(first)
-                let ids = term.reading.map(dictionary.character2charId)
-                let indices = dictionary.perfectMatchingSearch(query: key, charIDs: ids, state: self.dicdataStoreState)
-                let words = dictionary.getDicdataFromLoudstxt3(identifier: key, indices: indices, state: self.dicdataStoreState)
-                let entry = words.filter { $0.word == term.surface && $0.ruby == term.reading && DicdataStore.needWValueMemory($0) }
-                    .max(by: { $0.value() < $1.value() })
-                    ?? DicdataElement(word: term.surface, ruby: term.reading, cid: CIDData.一般名詞.cid, mid: MIDData.一般.mid, value: -8)
-                state.learningMemoryManager.update(data: [entry])
-            }
-            self.nagamochiSearchDictionary = (terms, state)
+        let lookupStart = DispatchTime.now().uptimeNanoseconds
+        let context = zenzaiMode.checkpointContext
+        let searchesCheckpoints = context?.useLearnedCandidates == true
+        let terms = self.historyTerms(
+            for: inputData, model: model, searchCheckpoints: searchesCheckpoints,
+            useUserDictionary: zenzaiMode.useUserDictionaryHistory
+        )
+        let corrections = searchesCheckpoints && terms.learned.isEmpty
+            ? self.learnedCorrectionHints(for: inputData, directory: history.disk.learnedCorrectionDirectory)
+            : []
+        func select() -> ZenzHistorySelection {
+            model.selectHistoryCheckpoint(
+                reading: inputData.convertTarget,
+                context: context,
+                learnedTerms: terms.learned,
+                userDictionaryTerms: terms.userDictionary,
+                learnedCorrectionTerms: corrections
+            )
         }
-        state.updateKeyboardLanguage(self.dicdataStoreState.keyboardLanguage)
-        let result = self.converter.kana2lattice_all(composing, N_best: 1, needTypoCorrection: false, dicdataStoreState: state)
-        let candidates = result.result.getCandidateData().map(self.converter.processClauseCandidate)
-        guard let best = candidates.max(by: { $0.value < $1.value }) else { return [] }
-        let bestTerms = best.data.compactMap { NagamochiCorrectionTerm(reading: $0.ruby, surface: $0.word) }
-        return Set(bestTerms).intersection(terms)
+        var selection = select()
+        if self.recoverLostNagamochiHistory() {
+            selection = select()
+        }
+        let lookup = context.map { _ in
+            ZenzaiCheckpointLookup(
+                matched: selection.matched, restored: selection.restored,
+                elapsedNanoseconds: DispatchTime.now().uptimeNanoseconds - lookupStart
+            )
+        }
+        return (selection, lookup)
     }
 
     /// 入力からラティスを構築する関数。状況に応じて呼ぶ関数を分ける。
@@ -1867,34 +2252,52 @@ public final class KanaKanjiConverter {
             if perf.enabled {
                 perf.count { $0.zenzaiLatticeCount += 1 }
             }
-            let checkpointID: UUID?
-            // [Hazkey Community Patch]
-            // Linuxは通常のZenzai経路で再帰型モデルを使用するため、読み込んだモデルでも判定する
-            if !zenzaiMode.backend.isRecurrent && !model.isRecurrent {
-                checkpointID = nil
-            } else if useCorrectionHistory, let store = try? self.correctionHistory(for: zenzaiMode, isRecurrent: model.isRecurrent) {
-                let context = NagamochiCorrectionHistory.Context(zenzaiMode.versionDependentMode)
-                let terms = self.matchingNagamochiTerms(store, input: inputData)
-                checkpointID = model.selectCorrectionCheckpoint(store.select(matching: terms, context: context), store: store)
-            } else {
-                checkpointID = model.selectCorrectionCheckpoint(nil)
-            }
-            if checkpointID != self.nagamochiMemoizedCheckpointID {
-                self.purgeZenzaiMemoizationCache()
-                self.nagamochiMemoizedCheckpointID = checkpointID
-            }
+            let personalization = self.getZenzaiPersonalization(mode: zenzaiMode.personalizationMode)
+            let defersEvaluation = !zenzaiMode.requestRichCandidates && personalization == nil
+                && self.converter.resolvePredictiveInputSource(
+                    composingText: inputData, inputStyle: inputData.input.last?.inputStyle ?? .direct
+                ).droppedSuffixCount > 0
+            let (history, lookup) = self.selectNagamochiHistory(
+                for: inputData, model: model, zenzaiMode: zenzaiMode,
+                useCorrectionHistory: useCorrectionHistory, defersEvaluation: defersEvaluation
+            )
+            self.lastZenzaiCheckpointLookup = lookup
             let session = self.currentSessionState
+            // [Hazkey Community Patch]
+            // 訂正履歴の土台が変わった場合も固定した段は保つ
+            // 訂正語の辞書は全セッションで共有するため、別のセッションが作り直した場合も下書きを捨てる
+            let draftSerial = self.checkpointDictionary?.serial
+            let changesDraft = session.zenzaiPreferredLearnedTerms != history.preferredLearnedTerms
+                || (!history.preferredLearnedTerms.isEmpty && session.zenzaiDraftDictionarySerial != draftSerial)
+            let changesBase = session.zenzaiCheckpointID != history.checkpointID
+            let previousCache = if changesDraft {
+                session.zenzaiCache?.keepingOnlyAcceptedPrefix()
+            } else if changesBase {
+                session.zenzaiCache?.forDifferentHistory()
+            } else {
+                session.zenzaiCache
+            }
+            if changesDraft || changesBase {
+                // 前の土台や下書きで作成した予測候補を先頭へ混ぜない
+                self.invalidateStablePredictionCandidateCache()
+            }
+            let draftState = history.preferredLearnedTerms.isEmpty
+                ? self.dicdataStoreState
+                : self.checkpointDictionary?.state ?? self.dicdataStoreState
             let (result, nodes, cache) = self.converter.all_zenzai(
                 inputData,
                 zenz: model,
-                zenzaiCache: session.nagamochiCheckpointID == checkpointID ? session.zenzaiCache : session.zenzaiCache?.forDifferentHistory(),
+                zenzaiCache: previousCache,
                 zenzaiMemoizationCache: self.zenzaiMemoizationCache,
                 inferenceLimit: zenzaiMode.inferenceLimit,
                 requestRichCandidates: zenzaiMode.requestRichCandidates,
-                personalizationMode: self.getZenzaiPersonalization(mode: zenzaiMode.personalizationMode),
+                defersEvaluationForPendingInput: defersEvaluation,
+                personalizationMode: personalization,
                 versionDependentConfig: zenzaiMode.versionDependentMode,
-                dicdataStoreState: self.dicdataStoreState,
-                wordProtection: Kana2Kanji.ZenzaiWordProtection(learnedWords: zenzaiMode.protectedLearnedWords)
+                dicdataStoreState: draftState,
+                wordProtection: Kana2Kanji.ZenzaiWordProtection(learnedWords: zenzaiMode.protectedLearnedWords),
+                checkpointID: history.checkpointID,
+                preferredLearnedTerms: history.preferredLearnedTerms
             )
             self.updateCurrentSessionState {
                 // [Hazkey Community Patch]
@@ -1902,9 +2305,25 @@ public final class KanaKanjiConverter {
                 $0.previousInputData = conversionTarget
                 $0.latticeIsFromZenzai = true
                 $0.zenzaiCache = cache
-                $0.nagamochiCheckpointID = checkpointID
+                $0.zenzaiCheckpointID = history.checkpointID
+                $0.zenzaiUserDictionaryTerms = history.userDictionaryTerms
+                $0.zenzaiPreferredLearnedTerms = history.preferredLearnedTerms
+                $0.zenzaiDraftDictionarySerial = draftSerial
             }
             return (result, nodes)
+        }
+
+        // [Hazkey Community Patch]
+        // Zenzaiを使用しない要求では訂正履歴の選択を解除し、固定した段は保つ
+        self.lastZenzaiCheckpointLookup = nil
+        if !self.currentSessionState.zenzaiUserDictionaryTerms.isEmpty
+            || !self.currentSessionState.zenzaiPreferredLearnedTerms.isEmpty {
+            self.updateCurrentSessionState {
+                $0.zenzaiCache = $0.zenzaiCache?.keepingOnlyAcceptedPrefix()
+                $0.zenzaiCheckpointID = .none
+                $0.zenzaiUserDictionaryTerms = []
+                $0.zenzaiPreferredLearnedTerms = []
+            }
         }
 
         // [Hazkey Community Patch]
@@ -2082,7 +2501,13 @@ public final class KanaKanjiConverter {
         }
         if options.shouldResetMemory {
             self.resetMemory()
-            try? self.resetNagamochiCorrectionHistory(options.zenzaiMode)
+            if let directory = options.zenzaiMode.correctionHistoryDirectory {
+                do {
+                    try self.forgetNagamochiHistory(directory: directory)
+                } catch {
+                    NSLog("Could not erase the Nagamochi correction history: %@", error.localizedDescription)
+                }
+            }
         }
         if measureL3 {
             let dicdataStart = perf.now()

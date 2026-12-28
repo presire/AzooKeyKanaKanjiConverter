@@ -161,7 +161,7 @@ final class NeuralRuntimeContext {
 
     func snapshot(_ sequence: Int32) -> Data? {
         let size = self.api.state_size(self.handle, sequence)
-        guard size > 0, size <= NagamochiCorrectionHistory.maxStateSize else { return nil }
+        guard size > 0, size <= NagamochiHistoryDisk.maxStateSize else { return nil }
         var data = Data(count: size)
         let bytes = data.withUnsafeMutableBytes {
             self.api.read_state(self.handle, $0.bindMemory(to: UInt8.self).baseAddress, size, sequence)

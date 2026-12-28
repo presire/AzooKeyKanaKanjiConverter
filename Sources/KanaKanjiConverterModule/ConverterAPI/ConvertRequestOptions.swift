@@ -12,6 +12,13 @@ package enum ZenzaiBackend: Sendable, Equatable {
     case zenz
     case nagamochi(library: URL)
 
+    var cacheIdentity: String {
+        switch self {
+        case .zenz: "zenz"
+        case .nagamochi(let library): library.absoluteURL.absoluteString
+        }
+    }
+
     var isRecurrent: Bool {
         if case .nagamochi = self { return true }
         return false
@@ -281,12 +288,18 @@ public struct ConvertRequestOptions: Sendable {
         ///    - personalizationMode: values for personalization.
         ///    - versionDependentMode: specify zenz model version and its configuration.
         ///    - deviceConfig: GGMLバックエンドデバイスの構成 (GPUへオフロードする層数とデバイス選択)
-        ///    - correctionHistoryDirectory: 訂正履歴の保存先 (再帰型モデルの場合のみ使用し、nilなら訂正履歴を使用しない)
+        ///    - correctionHistoryDirectory: 訂正履歴の保存先となる学習の保存先 (再帰型モデルの場合のみ使用し、nilなら訂正履歴を使用しない)
+        ///    - searchCorrectionCheckpoints: 訂正履歴を記録し、過去の訂正と一致した変換で使用する
+        ///    - useUserDictionaryHistory: 入力に含まれるユーザ辞書の語を履歴に加えて評価する
         ///
         /// - Note: [Hazkey Community Patch]
-        ///   Linuxは再帰型モデルもこの経路で読み込むため、訂正履歴の保存先を受け取る
-        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), deviceConfig: DeviceConfig = DeviceConfig(), correctionHistoryDirectory: URL? = nil) -> Self {
-            ZenzaiMode(
+        ///   Linuxは再帰型モデルもこの経路で読み込むため、訂正履歴の保存先と設定を受け取る
+        public static func on(weight: URL, inferenceLimit: Int = 10, requestRichCandidates: Bool = false, personalizationMode: PersonalizationMode?, versionDependentMode: ZenzaiVersionDependentMode = .v3(.init()), deviceConfig: DeviceConfig = DeviceConfig(), correctionHistoryDirectory: URL? = nil, searchCorrectionCheckpoints: Bool = true, useUserDictionaryHistory: Bool = true) -> Self {
+            let (left, right): (String?, String?) = switch versionDependentMode {
+            case let .v2(mode): (mode.leftSideContext, nil)
+            case let .v3(mode): (mode.leftSideContext, mode.rightSideContext)
+            }
+            return ZenzaiMode(
                 enabled: true,
                 weightURL: weight,
                 inferenceLimit: inferenceLimit,
@@ -294,6 +307,10 @@ public struct ConvertRequestOptions: Sendable {
                 personalizationMode: personalizationMode,
                 versionDependentMode: versionDependentMode,
                 deviceConfig: deviceConfig,
+                checkpointContext: correctionHistoryDirectory != nil && searchCorrectionCheckpoints
+                    ? .init(left: left ?? "", right: right ?? "", inferDocumentScope: true, useLearnedCandidates: true)
+                    : nil,
+                useUserDictionaryHistory: correctionHistoryDirectory != nil && useUserDictionaryHistory,
                 correctionHistoryDirectory: correctionHistoryDirectory
             )
         }
@@ -308,7 +325,9 @@ public struct ConvertRequestOptions: Sendable {
             inferenceLimit: Int = 10,
             requestRichCandidates: Bool = false,
             context: ZenzaiV3DependentMode = .init(),
-            correctionHistoryDirectory: URL? = nil
+            correctionHistoryDirectory: URL? = nil,
+            searchCorrectionCheckpoints: Bool = true,
+            useUserDictionaryHistory: Bool = true
         ) -> Self {
             ZenzaiMode(
                 enabled: true,
@@ -320,6 +339,11 @@ public struct ConvertRequestOptions: Sendable {
                 // このフォークのZenzaiModeはデバイス構成に既定値を持たないため、既定の構成 (自動選択) を明示する
                 deviceConfig: DeviceConfig(),
                 backend: .nagamochi(library: backendLibrary),
+                checkpointContext: correctionHistoryDirectory != nil && searchCorrectionCheckpoints
+                    ? .init(left: context.leftSideContext ?? "", right: context.rightSideContext ?? "",
+                            inferDocumentScope: true, useLearnedCandidates: true)
+                    : nil,
+                useUserDictionaryHistory: correctionHistoryDirectory != nil && useUserDictionaryHistory,
                 correctionHistoryDirectory: correctionHistoryDirectory
             )
         }
@@ -335,6 +359,8 @@ public struct ConvertRequestOptions: Sendable {
         /// - Note: [Hazkey Community Patch]
         var deviceConfig: DeviceConfig
         var backend: ZenzaiBackend = .zenz
+        var checkpointContext: KanaKanjiConverter.ZenzaiCheckpointContext?
+        var useUserDictionaryHistory = false
         var correctionHistoryDirectory: URL?
 
         // [Hazkey Community Patch]
