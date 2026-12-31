@@ -169,6 +169,54 @@ final class PredictiveInputCacheTests: XCTestCase {
         }
     }
 
+    // [Hazkey Community Patch]
+    func testPredictiveInputSourceExcludesDirectInputFromPendingRoman() {
+        let kanaKanji = Kana2Kanji(dicdataStore: DicdataStore(dictionaryURL: URL(fileURLWithPath: "")))
+        let cases: [(typed: String, base: String, dropped: Int)] = [
+            ("w", "GitHub", 1),
+            ("sh", "GitHub", 2),
+            ("kk", "GitHubっ", 1),
+        ]
+        for testCase in cases {
+            var composingText = ComposingText()
+            composingText.insertAtCursorPosition("GitHub", inputStyle: .direct)
+            composingText.insertAtCursorPosition(testCase.typed, inputStyle: .roman2kana)
+
+            let source = kanaKanji.resolvePredictiveInputSource(composingText: composingText, inputStyle: .roman2kana)
+
+            XCTAssertEqual(source.baseConvertTarget, testCase.base, testCase.typed)
+            XCTAssertEqual(source.droppedSuffixCount, testCase.dropped, testCase.typed)
+            XCTAssertFalse(source.possibleNexts.isEmpty, testCase.typed)
+        }
+    }
+
+    // [Hazkey Community Patch]
+    func testPredictiveInputSourceHasNoPendingRomanAfterDirectInputOnly() {
+        let kanaKanji = Kana2Kanji(dicdataStore: DicdataStore(dictionaryURL: URL(fileURLWithPath: "")))
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition("w", inputStyle: .direct)
+
+        let source = kanaKanji.resolvePredictiveInputSource(composingText: composingText, inputStyle: .roman2kana)
+
+        XCTAssertEqual(source.baseConvertTarget, "w")
+        XCTAssertEqual(source.droppedSuffixCount, 0)
+        XCTAssertTrue(source.possibleNexts.isEmpty)
+    }
+
+    // [Hazkey Community Patch]
+    func testPredictiveInputSourceKeepsPendingRomanWithoutDirectInput() {
+        let kanaKanji = Kana2Kanji(dicdataStore: DicdataStore(dictionaryURL: URL(fileURLWithPath: "")))
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition("arigats", inputStyle: .roman2kana)
+        XCTAssertEqual(composingText.convertTarget, "ありがts")
+
+        let source = kanaKanji.resolvePredictiveInputSource(composingText: composingText, inputStyle: .roman2kana)
+
+        XCTAssertEqual(source.baseConvertTarget, "ありが")
+        XCTAssertEqual(source.droppedSuffixCount, 2)
+        XCTAssertFalse(source.possibleNexts.isEmpty)
+    }
+
     func testRemainingPredictionReturnsUnconsumedSuffix() {
         let entry = PredictiveInputCacheEntry(
             context: .init(

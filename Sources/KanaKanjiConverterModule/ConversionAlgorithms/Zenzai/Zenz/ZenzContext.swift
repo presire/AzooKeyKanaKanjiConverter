@@ -601,6 +601,11 @@ private enum ZenzBackend {
         // この失敗はSwiftのdo/catchでは捕捉できない
         Self.pinVulkanICDIfNeeded()
 
+        // [Hazkey Community Patch]
+        // KVキャッシュを共有するコンテキスト (ctx_params) でも、注意機構の計算経路を共有しない場合と同じにする
+        // 既定の経路では、一部のGPUで丸めの差により変換結果が変わる
+        setenv("LLAMA_KV_ROWS_DISABLE", "1", 1)
+
         llama_backend_init()
     }()
 
@@ -1321,6 +1326,10 @@ final class ZenzContext {
     private let n_len: Int32 = 512
     private let evalSeqId: llama_seq_id = 0
     private let inputPredictionSeqId: llama_seq_id = 1
+    /// 読みの採点で、2つ目の読みを置くシーケンス (再帰型でないモデルのみ)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    private let readingScoreSeqId: llama_seq_id = 2
     /// 評価用プロンプトの固定接頭辞の状態を置くシーケンス (再帰型モデルのみ)
     ///
     /// - Note: [Hazkey Community Patch]
@@ -1431,7 +1440,9 @@ final class ZenzContext {
     ) {
         self.sharedModel = sharedModel
         self.context = context
-        self.batch = llama_batch_init(512, 0, 1)
+        // [Hazkey Community Patch]
+        // 読みの採点では、共通の先頭のトークンを2本のシーケンスで共有する
+        self.batch = llama_batch_init(512, 0, 2)
         self.richLogitsRows = RichLogitsRowStore(rowWidth: Int(llama_vocab_n_tokens(sharedModel.vocab)))
         self.currentDeviceConfig = deviceConfig
         self.readingStates = Self.makeReadingStates(sequenceCount: readingSequenceCount)
@@ -1561,6 +1572,13 @@ final class ZenzContext {
         if recurrent {
             ctx_params.n_seq_max = UInt32(self.recurrentBaseSequenceCount + readingSequenceCount)
             ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED
+        } else {
+            // [Hazkey Community Patch]
+            // 評価・入力予測・読みの採点の3本で、KVキャッシュを共有する (既定の1本では、評価以外の推論が失敗する)
+            ctx_params.n_seq_max = 3
+            #if Zenzai || ZenzaiCPU
+            ctx_params.kv_unified = true
+            #endif
         }
         // 推論時間は呼び出し側で計測する
         // llama.cpp内部の統計更新は不要
@@ -3026,6 +3044,88 @@ final class ZenzContext {
 
     func inputPredictionLogits(tokens: [llama_token], startOffset: Int) -> UnsafeMutablePointer<Float>? {
         self.getLogits(tokens: tokens, logits_start_index: startOffset, seqId: inputPredictionSeqId)
+    }
+
+    /// 前置きの後に続く2つのトークン列の対数確率を、1回の推論で求める
+    ///
+    /// 共通の先頭のトークンは差が出ないため、対数確率に含めない
+    ///
+    /// 評価用のシーケンスは変更せず、先頭が一致する範囲のみをKVキャッシュから写して使用する
+    ///
+    /// - Parameters:
+    ///   - first: 前置きを含むトークン列
+    ///   - second: 前置きを含むトークン列 (firstと少なくとも先頭の1トークンが一致する)
+    /// - Returns: それぞれの、共通の先頭より後ろの対数確率の合計。推論に失敗した場合はnil
+    ///
+    /// - Note: [Hazkey Community Patch]
+    func continuationScores(_ first: [llama_token], _ second: [llama_token]) -> (Float, Float)? {
+        let commonCount = first.commonPrefix(with: second).count
+        let sequences: [(id: llama_seq_id, tokens: [llama_token])] = [(self.inputPredictionSeqId, first), (self.readingScoreSeqId, second)]
+        let fedCount = sequences.reduce(commonCount) { $0 + max(0, $1.tokens.count - 1 - commonCount) }
+        guard commonCount > 0, fedCount <= Int(self.n_len) else { return nil }
+        let perfStart = ZenzInferencePerf.shared.enabled ? DispatchTime.now().uptimeNanoseconds : 0
+        defer {
+            if perfStart != 0 {
+                ZenzInferencePerf.shared.record(DispatchTime.now().uptimeNanoseconds - perfStart)
+                Self.consumeLlamaPerf(on: self.context)
+            }
+        }
+
+        let memory = llama_get_memory(self.context)
+        let cachedCount = min((self.prevInputBySeq[self.evalSeqId] ?? []).commonPrefix(with: first).count, commonCount - 1)
+        func clear() {
+            for sequence in sequences {
+                _ = Self.measureMemorySequenceOperation { llama_memory_seq_rm(memory, sequence.id, 0, -1) }
+            }
+            self.prevInputBySeq[self.inputPredictionSeqId] = nil
+        }
+        clear()
+        defer { clear() }
+        if cachedCount > 0 {
+            for sequence in sequences {
+                Self.measureMemorySequenceOperation {
+                    llama_memory_seq_cp(memory, self.evalSeqId, sequence.id, 0, llama_pos(cachedCount))
+                }
+            }
+        }
+
+        // ロジットの行は、共通の先頭の最後のトークン、firstの続き、secondの続きの順に並ぶ
+        self.batch.n_tokens = 0
+        for index in cachedCount ..< commonCount {
+            llama_batch_add(&self.batch, first[index], Int32(index), sequences.map(\.id), logits: index == commonCount - 1)
+        }
+        for sequence in sequences {
+            for index in commonCount ..< max(commonCount, sequence.tokens.count - 1) {
+                llama_batch_add(&self.batch, sequence.tokens[index], Int32(index), [sequence.id], logits: true)
+            }
+        }
+        guard llama_decode(self.context, self.batch) == 0, let logits = llama_get_logits(self.context) else { return nil }
+        ZenzInferencePerf.shared.count {
+            $0.inferenceCount += 1
+            $0.fedTokenCount += fedCount - cachedCount
+            $0.reusedTokenCount += cachedCount
+        }
+
+        var firstRow = 1
+        let scores = sequences.map { sequence in
+            var score: Float = 0
+            for index in commonCount ..< max(commonCount, sequence.tokens.count) {
+                let row = index == commonCount ? 0 : firstRow + index - commonCount - 1
+                score += Self.logSoftmax(logits + row * self.vocabSize, count: self.vocabSize, at: Int(sequence.tokens[index]))
+            }
+            firstRow += max(0, sequence.tokens.count - 1 - commonCount)
+            return score
+        }
+        return (scores[0], scores[1])
+    }
+
+    private static func logSoftmax(_ logits: UnsafePointer<Float>, count: Int, at index: Int) -> Float {
+        let row = UnsafeBufferPointer(start: logits, count: count)
+        var maximum = -Float.infinity
+        for value in row where value > maximum { maximum = value }
+        var sum: Float = 0
+        for value in row { sum += expf(value - maximum) }
+        return row[index] - maximum - logf(sum)
     }
 
     /// - Note: [Hazkey Community Patch]

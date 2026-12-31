@@ -91,6 +91,12 @@ enum ZenzPromptBuilder {
         return prompt + inputTag + input
     }
 
+    // [Hazkey Community Patch]
+    /// 読みの採点に使用する前置きを構築する
+    static func readingScoringPrompt(leftSideContext: String) -> String {
+        (leftSideContext.isEmpty ? "" : contextTag + leftSideContext) + inputTag
+    }
+
     static func typoCorrectionPromptPrefix(leftSideContext: String) -> String {
         if leftSideContext.isEmpty {
             return inputTag

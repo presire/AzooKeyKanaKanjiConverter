@@ -396,6 +396,31 @@ extension Kana2Kanji {
             zip(lhs, rhs).prefix { $0 == $1 }.count
         }
 
+        // [Hazkey Community Patch]
+        /// 前回の入力とラティスから、新しい入力と一致する先頭の部分を切り出す
+        ///
+        /// 切る位置は、前回の入力でかなが完成している打鍵の境界に限る
+        ///
+        /// 数の語は直後が数字かどうかで変わるため、数字の直後では切らない
+        private static func commonDraft(
+            inputData: ComposingText, lattice: Lattice, newInputData: ComposingText
+        ) -> (inputData: ComposingText, lattice: Lattice) {
+            let commonInputCount = zip(inputData.input, newInputData.input).prefix { $0 == $1 }.count
+            guard commonInputCount < inputData.input.count else { return (inputData, lattice) }
+            let boundaries = inputData.inputIndexToSurfaceIndexMap()
+            let surface = Array(inputData.convertTarget)
+            for inputCount in stride(from: commonInputCount, to: 0, by: -1) {
+                guard let surfaceCount = boundaries[inputCount], surfaceCount > 0,
+                      !surface[surfaceCount - 1].isNumber else { continue }
+                var common = ComposingText()
+                common.insertAtCursorPosition(Array(inputData.input.prefix(inputCount)))
+                if common.convertTarget == inputData.convertTarget.prefix(surfaceCount) {
+                    return (common, lattice.prefix(inputCount: inputCount, surfaceCount: surfaceCount))
+                }
+            }
+            return (inputData, lattice)
+        }
+
         func getPreprocessedLattice(for newInputData: ComposingText, kanaKanji: Kana2Kanji, dicdataStoreState: DicdataStoreState) -> Lattice? {
             guard let cachedLattice, let cachedLatticeInputData else { return nil }
 
@@ -406,12 +431,18 @@ extension Kana2Kanji {
                 return cachedLattice
             }
 
+            // [Hazkey Community Patch]
+            // 途中の打鍵が変わった場合は、変わらない先頭のラティスのみを引き継ぐ
+            let common = Self.commonDraft(
+                inputData: cachedLatticeInputData, lattice: cachedLattice, newInputData: newInputData
+            )
+
             // 逐次入力の場合は差分更新でlatticeを構築
             return kanaKanji.buildLatticeWithIncrementalCache(
                 inputData: newInputData,
                 inputCount: newInputData.input.count,
                 surfaceCount: newInputData.convertTarget.count,
-                incrementalCacheInfo: (inputData: cachedLatticeInputData, lattice: cachedLattice),
+                incrementalCacheInfo: common,
                 dicdataStoreState: dicdataStoreState
             )
         }

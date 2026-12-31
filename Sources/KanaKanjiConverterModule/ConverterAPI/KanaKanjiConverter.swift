@@ -247,6 +247,20 @@ public final class KanaKanjiConverter {
         return try operation()
     }
 
+    // [Hazkey Community Patch]
+    /// 別のセッションが作成した下書きのラティスを、現在のセッションの次の変換で再利用する
+    ///
+    /// 先頭の打鍵が同じ組成を別のセッションで変換する時に、辞書引きのやり直しを減らす
+    ///
+    /// モデルの評価の結果と固定した候補は引き継がない
+    public func adoptDraft(from sessionID: ConversionSessionID) {
+        guard let source = self.sessions[sessionID], source.zenzaiPreferredLearnedTerms.isEmpty else { return }
+        self.updateCurrentSessionState {
+            guard $0.zenzaiPreferredLearnedTerms.isEmpty else { return }
+            $0.zenzaiCache = source.zenzaiCache?.removingPrefixCandidate()
+        }
+    }
+
     private func withScratchSession<T>(_ body: () -> T) -> T {
         let scratchID = ConversionSessionID(rawValue: "scratch-\(UUID().uuidString)")
         self.sessions[scratchID] = self.currentSessionState

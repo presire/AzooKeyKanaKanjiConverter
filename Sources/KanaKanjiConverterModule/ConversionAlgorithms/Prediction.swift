@@ -132,7 +132,14 @@ extension Kana2Kanji {
         composingText: ComposingText,
         table: InputTable
     ) -> (baseConvertTarget: String, possibleNexts: [String])? {
-        let romanSuffix = composingText.convertTarget.suffix(while: { String($0).onlyRomanAlphabet })
+        var romanSuffix = composingText.convertTarget.suffix(while: { String($0).onlyRomanAlphabet })
+        // [Hazkey Community Patch]
+        // 直接入力した英字は打ちかけのローマ字に含めない
+        // 入力方式が変わる所で変換は独立するため、最後の直接入力より後ろの要素のみで作った文字数に限る
+        if let lastDirectIndex = composingText.input.lastIndex(where: { $0.inputStyle == .direct && $0.piece != .compositionSeparator }) {
+            let typedAfterDirect = ComposingText.getConvertTarget(for: composingText.input[(lastDirectIndex + 1)...])
+            romanSuffix = romanSuffix.suffix(typedAfterDirect.count)
+        }
         guard !romanSuffix.isEmpty else {
             return nil
         }

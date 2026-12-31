@@ -308,6 +308,17 @@ package final class Zenz {
     }
 
     // [Hazkey Community Patch]
+    /// 左文脈の後に続く読みとして、firstがsecondより自然な度合いを返す (採点できない場合はnil)
+    ///
+    /// 再帰型は採点用のシーケンスを持たず、jinenは読みの採点の傾向がzenzと異なるため対象にしない
+    func readingPreference(of first: String, over second: String, leftSideContext: String) -> Float? {
+        self.inferenceLock.withLock {
+            guard let context = self.zenzContext, !context.isRecurrent, !context.isJinenModel else { return nil }
+            return context.readingPreference(of: first, over: second, leftSideContext: leftSideContext)
+        }
+    }
+
+    // [Hazkey Community Patch]
     // Nagamochiの読みの状態の先読み (推論と同じロックで直列化する)
 
     var hasReadingReservation: Bool {
