@@ -10,6 +10,10 @@ struct LatticeNodeArray: Sequence {
     func makeIterator() -> Chain2Sequence<[LatticeNode], [LatticeNode]>.Iterator {
         inputIndexedNodes.chained(surfaceIndexedNodes).makeIterator()
     }
+
+    var isEmpty: Bool {
+        self.inputIndexedNodes.isEmpty && self.surfaceIndexedNodes.isEmpty
+    }
 }
 
 struct LatticeDualIndexMap: Sendable {
@@ -140,6 +144,10 @@ struct Lattice: Sequence {
 
     private var inputIndexedNodes: [[LatticeNode]]
     private var surfaceIndexedNodes: [[LatticeNode]]
+
+    /// ノードの列を持つ、入力と表層それぞれの位置の数
+    var inputCount: Int { self.inputIndexedNodes.count }
+    var surfaceCount: Int { self.surfaceIndexedNodes.count }
 
     func prefix(inputCount: Int, surfaceCount: Int) -> Lattice {
         let filterClosure: (LatticeNode) -> Bool = { (node: LatticeNode) -> Bool in

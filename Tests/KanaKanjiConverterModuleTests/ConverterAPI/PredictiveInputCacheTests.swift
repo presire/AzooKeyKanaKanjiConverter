@@ -285,4 +285,23 @@ final class PredictiveInputCacheTests: XCTestCase {
         XCTAssertEqual(candidates.map(\.text), ["おはようございます"])
         XCTAssertEqual(candidates.first?.composingCount, .surfaceCount(4))
     }
+
+    // [Hazkey Community Patch]
+    /// 次の入力でかなへ変わり得る英字が末尾にある場合のみ、未確定と判定する
+    func testHasPendingRomanInputDetectsOnlyConvertibleSuffix() {
+        let converter = KanaKanjiConverter.withoutDictionary()
+        func isPending(_ text: String, _ inputStyle: InputStyle = .roman2kana) -> Bool {
+            var composingText = ComposingText()
+            composingText.insertAtCursorPosition(text, inputStyle: inputStyle)
+            return converter.hasPendingRomanInput(composingText)
+        }
+
+        for text in ["k", "n", "kon", "kaky"] {
+            XCTAssertTrue(isPending(text), text)
+        }
+        for text in ["", "ka", "konn", "kaqk"] {
+            XCTAssertFalse(isPending(text), text)
+        }
+        XCTAssertFalse(isPending("k", .direct))
+    }
 }

@@ -183,7 +183,10 @@ extension Kana2Kanji {
         var osuserdict: [DicdataElement] = dicdataStore.getPrefixMatchDynamicUserDict(lastRuby, state: dicdataStoreState)
 
         let lastCandidate: Candidate = prepart.isEmpty ? Candidate(text: "", value: .zero, composingCount: .inputCount(0), lastMid: MIDData.EOS.mid, data: []) : self.processClauseCandidate(prepart)
-        let lastRcid: Int = lastCandidate.data.last?.rcid ?? CIDData.BOS.cid
+        // [Hazkey Community Patch]
+        // 直前の語は、prepartの文節に対応する語の末尾から取る
+        // prepart.dataは予測する文節の語も含むため、その末尾を使用すると「変更|す」の「す」から接続を計算し、「変更する」より「変更すご」が上になる
+        let lastRcid: Int = datas.last?.rcid ?? CIDData.BOS.cid
         let nextLcid: Int = prepart.lastClause?.nextLcid ?? CIDData.BOS.cid
         let lastMid: Int = lastCandidate.lastMid
         let composingCount: ComposingCount = .composite(lastCandidate.composingCount, .surfaceCount(lastRubyCount))
@@ -226,12 +229,19 @@ extension Kana2Kanji {
 
         result.reserveCapacity(N_best &+ 1)
         let ccLatter = self.dicdataStore.getCCLatter(lastRcid)
+        // [Hazkey Community Patch]
+        // 文の途中で1文字のみの文節は手がかりが少ないため、前の語とのつながりが弱い語を予測に出さない
+        // 学習した語とユーザ辞書の語は除かない
+        let minimumLinkValue: PValue? = !prepart.isEmpty && lastRubyCount == 1 ? -7 : nil
         for data in (dicdata + osuserdict) {
+            let ccValue: PValue = ccLatter.get(data.lcid)
+            let wValue: PValue = data.value()
+            if let minimumLinkValue, ccValue + wValue < minimumLinkValue, data.metadata.isDisjoint(with: [.isLearned, .isFromUserDictionary]) {
+                continue
+            }
             let includeMMValueCalculation = DicdataStore.includeMMValueCalculation(data)
             let mmValue: PValue = includeMMValueCalculation ? self.dicdataStore.getMMValue(lastMid, data.mid) : .zero
-            let ccValue: PValue = ccLatter.get(data.lcid)
             let penalty: PValue = -PValue(data.ruby.count &- lastRuby.count) * 1.0   // 文字数差をペナルティとする
-            let wValue: PValue = data.value()
             let newValue: PValue = lastCandidate.value + mmValue + ccValue + wValue + penalty - ignoreCCValue
             // 追加すべきindexを取得する
             let lastindex: Int = (result.lastIndex(where: {$0.value >= newValue}) ?? -1) + 1

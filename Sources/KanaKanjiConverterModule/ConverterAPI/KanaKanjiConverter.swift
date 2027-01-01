@@ -871,6 +871,37 @@ public final class KanaKanjiConverter {
         return uniqueStableCandidates + additionalCandidates
     }
 
+    /// 末尾に、ローマ字表でかなへ確定していない入力があるかを判定する
+    ///
+    /// リッチ候補を要求しない変換は、この入力がある間はモデルの評価を先送りする
+    ///
+    /// - Parameter composingText: 変換へ渡す組成テキスト
+    /// - Returns: 次の入力でかなへ変わり得る英字が末尾にある場合はtrue (直接入力と、表にない綴りではfalse)
+    /// - Note: [Hazkey Community Patch]
+    public func hasPendingRomanInput(_ composingText: ComposingText) -> Bool {
+        self.converter.resolvePredictiveInputSource(
+            composingText: composingText, inputStyle: composingText.input.last?.inputStyle ?? .direct
+        ).droppedSuffixCount > 0
+    }
+
+    /// 読みの大部分が等しい複数の変換の間、辞書を引いた結果を共有する
+    ///
+    /// 変換結果は変えない
+    ///
+    /// endSharingLookups()を呼ぶまでは、辞書・学習データ・入力言語を変えてはならない
+    ///
+    /// - Note: [Hazkey Community Patch]
+    public func beginSharingLookups() {
+        self.dicdataStoreState.sharedSurfaceLookups = SharedSurfaceLookups()
+    }
+
+    /// beginSharingLookups()で始めた共有を終える
+    ///
+    /// - Note: [Hazkey Community Patch]
+    public func endSharingLookups() {
+        self.dicdataStoreState.sharedSurfaceLookups = nil
+    }
+
     /// 元の読みと、その一部を書き換えた読みの、辞書の最良の値をまとめて返す
     ///
     /// 1打鍵違いの多数の読みから、変換する価値のあるものを選ぶために使用する
@@ -2477,9 +2508,7 @@ public final class KanaKanjiConverter {
             }
             let personalization = self.getZenzaiPersonalization(mode: zenzaiMode.personalizationMode)
             let defersEvaluation = !zenzaiMode.requestRichCandidates && personalization == nil
-                && self.converter.resolvePredictiveInputSource(
-                    composingText: inputData, inputStyle: inputData.input.last?.inputStyle ?? .direct
-                ).droppedSuffixCount > 0
+                && self.hasPendingRomanInput(inputData)
             let (history, lookup) = self.selectNagamochiHistory(
                 for: inputData, model: model, zenzaiMode: zenzaiMode,
                 useCorrectionHistory: useCorrectionHistory, defersEvaluation: defersEvaluation

@@ -839,10 +839,13 @@ extension Kana2Kanji {
                     if requestRichCandidates {
                         // alternativeConstraintsに従い、insertedCandidatesにデータを追加する
                         for alternativeConstraint in alternativeConstraints.reversed() where alternativeConstraint.probabilityRatio > 0.25 {
+                            // [Hazkey Community Patch]
+                            // 代替の制約も先頭に固定した表記を含むため、固定した範囲を引き継ぐ
                             let normalizedAlternativeConstraint = Self.normalizedZenzConstraint(
                                 alternativeConstraint.prefixConstraint,
                                 defaultHasEOS: false,
                                 ignoreMemoryAndUserDictionary: false,
+                                fixedPrefix: constraint.fixedPrefix,
                                 normalizesUnfixedConstraintForJinen: isJinen
                             )
                             // constructed candidatesのうちalternativeConstraint.prefixConstraintを満たすものを列挙する
@@ -854,8 +857,10 @@ extension Kana2Kanji {
                             if let mostLiklyCandidate {
                                 // 0番目は最良候補
                                 insertedCandidates.insert(mostLiklyCandidate, at: 1)
-                            } else if alternativeConstraint.probabilityRatio > 0.5 {
+                            } else if alternativeConstraint.probabilityRatio > 0.5, !ZenzInferencePerf.shared.deadlineExpired() {
                                 // 十分に高い確率の場合、変換器を実際に呼び出して候補を作ってもらう
+                                // [Hazkey Community Patch]
+                                // 推論期限を過ぎた後は、作成済みの候補のみを使用する
                                 lattice.resetNodeStates()
                                 let alternativeDraftStartedAt = ZenzInferencePerf.shared.now()
                                 let draftResult = self.kana2lattice_all_with_prefix_constraint(

@@ -432,6 +432,11 @@ public final class DicdataStore {
         if d < 0 {
             return true
         }
+        // [Hazkey Community Patch]
+        // 罰則は-2以上のため、差が2以上なら文字数を数えずに判定できる (空の語の罰則は負の無限大)
+        if d >= 2, !data.word.isEmpty {
+            return false
+        }
         return Self.getPenalty(data: data) < -d
     }
 
@@ -650,6 +655,7 @@ public final class DicdataStore {
 
     func movingTowardPrefixSearch(
         composingText: ComposingText,
+        surfaceCharacters: [Character],
         inputProcessRange: TypoCorrectionGenerator.ProcessRange?,
         surfaceProcessRange: TypoCorrectionGenerator.ProcessRange?,
         useMemory: Bool,
@@ -663,7 +669,7 @@ public final class DicdataStore {
         var generator = UnifiedGenerator()
         if let surfaceProcessRange {
             let surfaceGenerator = UnifiedGenerator.SurfaceGenerator(
-                surface: Array(composingText.convertTarget.toKatakana()),
+                surface: surfaceCharacters,
                 range: surfaceProcessRange
             )
             generator.register(surfaceGenerator)
@@ -982,9 +988,23 @@ public final class DicdataStore {
             }
         }
 
+        // [Hazkey Community Patch]
+        // 誤り訂正が無効なら、見つかる語は読みの範囲と隣の文字のみで決まる
+        let sharedLookups = needTypoCorrection ? nil : state.sharedSurfaceLookups
+        let surfaceCharacters = sharedLookups?.characters(of: composingText.convertTarget) ?? Array(composingText.convertTarget.toKatakana())
+        let sharedKey = surfaceProcessRange.flatMap { sharedLookups?.key(for: $0) }
+        if let sharedLookups, let sharedKey, let surfaceRange, let entries = sharedLookups[sharedKey] {
+            latticeNodes.reserveCapacity(entries.count)
+            for entry in entries {
+                appendNode(entry.data, endIndex: .surface(surfaceRange.startIndex + entry.length - 1))
+            }
+            return latticeNodes
+        }
+
         // MARK: 誤り訂正の対象を列挙する。非常に重い処理。
         let (stringToInfo, indices, additionalDicdata) = self.movingTowardPrefixSearch(
             composingText: composingText,
+            surfaceCharacters: surfaceCharacters,
             inputProcessRange: inputProcessRange,
             surfaceProcessRange: surfaceProcessRange,
             useMemory: state.learningMemoryManager.enabled,
@@ -1020,19 +1040,26 @@ public final class DicdataStore {
 
         // 機械的に一部のデータを生成する
         if let surfaceProcessRange {
-            let chars = Array(composingText.convertTarget.toKatakana())
-            var segment = String(chars[surfaceProcessRange.leftIndex ..< surfaceProcessRange.rightIndexRange.lowerBound])
+            var segment = String(surfaceCharacters[surfaceProcessRange.leftIndex ..< surfaceProcessRange.rightIndexRange.lowerBound])
             for i in surfaceProcessRange.rightIndexRange {
-                segment.append(String(chars[i]))
+                segment.append(String(surfaceCharacters[i]))
                 let result = self.getWiseDicdata(
                     convertTarget: segment,
                     surfaceRange: surfaceProcessRange.leftIndex ..< i + 1,
-                    fullText: chars,
+                    fullText: surfaceCharacters,
                     keyboardLanguage: state.keyboardLanguage
                 )
                 for element in result {
                     appendNode(element, endIndex: .surface(i))
                 }
+            }
+        }
+        if let sharedLookups, let sharedKey {
+            sharedLookups[sharedKey] = latticeNodes.compactMap { node in
+                guard case .surface(let from, let to) = node.range else {
+                    return nil
+                }
+                return (node.data, to - from)
             }
         }
         return latticeNodes

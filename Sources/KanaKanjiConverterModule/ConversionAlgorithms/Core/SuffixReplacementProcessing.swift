@@ -81,6 +81,7 @@ extension Kana2Kanji {
                 rawNodes: rawNodes
             )
             // (3)
+            var transitions = self.transitions(to: addedNodes, nBest: N_best)
             for nodeArray in lattice {
                 for node in nodeArray {
                     if node.prevs.isEmpty {
@@ -92,7 +93,7 @@ extension Kana2Kanji {
                     // 変換した文字数
                     let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                     if nextIndex.surfaceIndex != surfaceCount {
-                        self.updateNextNodes(with: node, nextNodes: addedNodes[index: nextIndex], nBest: N_best)
+                        self.updateNextNodes(with: node, at: nextIndex, transitions: &transitions)
                     }
                 }
             }
@@ -103,6 +104,7 @@ extension Kana2Kanji {
         // (3)
         // terminalNodesの各要素を結果ノードに接続する
         let result = LatticeNode.EOSNode
+        var transitions = self.transitions(to: terminalNodes, nBest: N_best)
 
         for (i, nodes) in terminalNodes.enumerated() {
             for node in nodes {
@@ -126,7 +128,7 @@ extension Kana2Kanji {
                 if nextIndex.surfaceIndex == surfaceCount {
                     self.updateResultNode(with: node, resultNode: result)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: terminalNodes[index: nextIndex], nBest: N_best)
+                    self.updateNextNodes(with: node, at: nextIndex, transitions: &transitions)
                 }
             }
         }

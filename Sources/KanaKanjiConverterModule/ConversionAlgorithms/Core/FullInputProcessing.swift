@@ -83,12 +83,14 @@ extension Kana2Kanji {
                 lattice: lattice,
                 latticeIndices: latticeIndices,
                 indexMap: indexMap,
+                inputCount: inputCount,
                 surfaceCount: surfaceCount,
                 nBest: N_best,
                 resultNode: result
             )
             return (result: result, lattice: lattice)
         }
+        var transitions = self.transitions(to: lattice, nBest: N_best)
         // 「i文字目から始まるnodes」に対して
         for (isHead, nodeArray) in lattice.indexedNodes(indices: latticeIndices) {
             // それぞれのnodeに対して
@@ -114,7 +116,7 @@ extension Kana2Kanji {
                 if nextIndex.surfaceIndex == surfaceCount {
                     self.updateResultNode(with: node, resultNode: result)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best)
+                    self.updateNextNodes(with: node, at: nextIndex, transitions: &transitions)
                 }
             }
         }
@@ -129,13 +131,13 @@ extension Kana2Kanji {
         lattice: Lattice,
         latticeIndices: [LatticeDualIndexMap.DualIndex],
         indexMap: LatticeDualIndexMap,
+        inputCount: Int,
         surfaceCount: Int,
         nBest: Int,
         resultNode: LatticeNode
     ) {
-        /// 遷移先のうち計算が必要なノード (開始位置の入力・表層の番号ごと)
-        var staleInputNodes: [Int: [LatticeNode]] = [:]
-        var staleSurfaceNodes: [Int: [LatticeNode]] = [:]
+        /// 遷移先のうち計算が必要なノード
+        var staleNodes: [LatticeNode] = []
         var changedInputIndices: Set<Int> = []
         var changedSurfaceIndices: Set<Int> = []
         for index in latticeIndices {
@@ -147,15 +149,14 @@ extension Kana2Kanji {
                     continue
                 }
                 node.unconstrainedForward = nil
-                switch node.range.startIndex {
-                case .input(let i): staleInputNodes[i, default: []].append(node)
-                case .surface(let i): staleSurfaceNodes[i, default: []].append(node)
-                }
+                staleNodes.append(node)
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 if let i = nextIndex.inputIndex { changedInputIndices.insert(i) }
                 if let i = nextIndex.surfaceIndex { changedSurfaceIndices.insert(i) }
             }
         }
+        let staleLattice = Lattice(inputCount: inputCount, surfaceCount: surfaceCount, rawNodes: staleNodes.map { [$0] })
+        var transitions = self.transitions(to: staleLattice, nBest: nBest)
         for index in latticeIndices {
             let isHead = index.inputIndex == 0 && index.surfaceIndex == 0
             for node in lattice[index: index] {
@@ -168,21 +169,17 @@ extension Kana2Kanji {
                 }
                 let nextIndex = indexMap.dualIndex(for: node.range.endIndex)
                 let reachesEnd = nextIndex.surfaceIndex == surfaceCount
-                let nextNodes = reachesEnd ? nil : LatticeNodeArray(
-                    inputIndexedNodes: nextIndex.inputIndex.flatMap { staleInputNodes[$0] } ?? [],
-                    surfaceIndexedNodes: nextIndex.surfaceIndex.flatMap { staleSurfaceNodes[$0] } ?? []
-                )
-                if let nextNodes, nextNodes.inputIndexedNodes.isEmpty, nextNodes.surfaceIndexedNodes.isEmpty {
+                if !reachesEnd, staleLattice[index: nextIndex].isEmpty {
                     continue
                 }
                 let wValue: PValue = node.data.value()
                 node.values = node.prevs.map {
                     $0.totalValue + wValue + (isHead ? self.dicdataStore.getCCValue($0.data.rcid, node.data.lcid) : 0)
                 }
-                if let nextNodes {
-                    self.updateNextNodes(with: node, nextNodes: nextNodes, nBest: nBest)
-                } else {
+                if reachesEnd {
                     self.updateResultNode(with: node, resultNode: resultNode)
+                } else {
+                    self.updateNextNodes(with: node, at: nextIndex, transitions: &transitions)
                 }
             }
         }
@@ -194,31 +191,16 @@ extension Kana2Kanji {
             resultNode.prevs.append(newnode)
         }
     }
+    // [Hazkey Community Patch]
+    /// 無視すべき語を除いた、接続先の表を用意する
+    func transitions(to lattice: Lattice, nBest: Int) -> LatticeTransitions {
+        LatticeTransitions(to: lattice, nBest: nBest) { self.dicdataStore.shouldBeRemoved(data: $0.data) }
+    }
+
     /// N-Best計算を高速に実行しつつ、遷移先ノードを更新する
-    func updateNextNodes(with node: LatticeNode, nextNodes: some Sequence<LatticeNode>, nBest: Int) {
-        let ccLatter = self.dicdataStore.getCCLatter(node.data.rcid)
-        for nextnode in nextNodes {
-            if self.dicdataStore.shouldBeRemoved(data: nextnode.data) {
-                continue
-            }
-            // クラスの連続確率を計算する。
-            let ccValue: PValue = ccLatter.get(nextnode.data.lcid)
-            // nodeの持っている全てのprevnodeに対して
-            for (index, value) in node.values.enumerated() {
-                let newValue: PValue = ccValue + value
-                // 追加すべきindexを取得する
-                let lastindex: Int = (nextnode.prevs.lastIndex(where: {$0.totalValue >= newValue}) ?? -1) + 1
-                if lastindex == nBest {
-                    continue
-                }
-                let newnode: RegisteredNode = node.getRegisteredNode(index, value: newValue)
-                // カウントがオーバーしている場合は除去する
-                if nextnode.prevs.count >= nBest {
-                    nextnode.prevs.removeLast()
-                }
-                // removeしてからinsertした方が速い (insertはO(N)なので)
-                nextnode.prevs.insert(newnode, at: lastindex)
-            }
-        }
+    ///
+    /// - Note: [Hazkey Community Patch]
+    func updateNextNodes(with node: LatticeNode, at nextIndex: LatticeDualIndexMap.DualIndex, transitions: inout LatticeTransitions) {
+        transitions.connect(from: node, values: node.values, to: nextIndex, ccLatter: self.dicdataStore.getCCLatter(node.data.rcid))
     }
 }

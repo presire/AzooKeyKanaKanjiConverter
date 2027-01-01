@@ -42,6 +42,7 @@ extension Kana2Kanji {
         }
         // (2)
         let result = LatticeNode.EOSNode
+        var transitions = self.transitions(to: lattice, nBest: N_best)
 
         for (isHead, nodeArray) in lattice.indexedNodes(indices: latticeIndices) {
             for node in nodeArray {
@@ -65,7 +66,7 @@ extension Kana2Kanji {
                 if nextIndex.inputIndex == inputCount || nextIndex.surfaceIndex == surfaceCount {
                     self.updateResultNode(with: node, resultNode: result)
                 } else {
-                    self.updateNextNodes(with: node, nextNodes: lattice[index: nextIndex], nBest: N_best)
+                    self.updateNextNodes(with: node, at: nextIndex, transitions: &transitions)
                 }
             }
         }

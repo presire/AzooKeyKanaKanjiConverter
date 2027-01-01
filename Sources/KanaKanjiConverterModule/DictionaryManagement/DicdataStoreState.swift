@@ -23,6 +23,9 @@ package final class DicdataStoreState {
     /// importDynamicUserDictionary(_:shortcuts:)で配列と同時に再作成する
     private(set) var dynamicUserDictionaryIndex = DynamicUserDictionaryIndex()
     var learningMemoryManager: LearningManager
+    // [Hazkey Community Patch]
+    /// 続けて行う変換の間で共有する、辞書を引いた結果 (共有しない場合はnil)
+    var sharedSurfaceLookups: SharedSurfaceLookups?
 
     var userDictionaryURL: URL?
     var memoryURL: URL? {

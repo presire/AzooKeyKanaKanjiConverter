@@ -1,3 +1,4 @@
+import Algorithms
 import Foundation
 @testable import KanaKanjiConverterModule
 @testable import KanaKanjiConverterModuleWithDefaultDictionary
@@ -65,30 +66,32 @@ final class HazkeyPrefixConstraintSingleBestTests: XCTestCase {
         XCTAssertEqual(self.best(one)?.text, self.best(three)?.text)
     }
 
-    /// 制約が空なら、N_best 1の最良経路の評価値は、制約なしの探索と同じ
+    /// 制約が空なら、評価値の高い順にN_best件の経路の評価値は、制約なしの探索と同じ
     ///
     /// ローマ字入力では、入力の位置と表記の位置から始まるノードが混在する
-    func testEmptyConstraintFindsSameBestValueAsUnconstrainedSearch() {
+    func testEmptyConstraintFindsSameBestValuesAsUnconstrainedSearch() {
         let dicdataStore = DicdataStore.withDefaultDictionary()
         let state = dicdataStore.prepareState()
         let kanaKanji = Kana2Kanji(dicdataStore: dicdataStore)
         for keys in ["kyouhaiitenkidesune", "watashihagakkouheittekimasita", "sinnkannsenndetoukyouniikimasu"] {
             var composingText = ComposingText()
             composingText.insertAtCursorPosition(keys, inputStyle: .roman2kana)
-            let expected = kanaKanji.kana2lattice_all(
-                composingText,
-                N_best: 1,
-                needTypoCorrection: false,
-                dicdataStoreState: state
-            ).result.prevs.map(\.totalValue).max()
-            let actual = kanaKanji.kana2lattice_all_with_prefix_constraint(
-                composingText,
-                N_best: 1,
-                constraint: Kana2Kanji.PrefixConstraint([]),
-                dicdataStoreState: state
-            ).result.prevs.map(\.totalValue).max()
-            XCTAssertNotNil(expected, keys)
-            XCTAssertEqual(actual, expected, keys)
+            for nBest in [1, 3] {
+                let expected = kanaKanji.kana2lattice_all(
+                    composingText,
+                    N_best: nBest,
+                    needTypoCorrection: false,
+                    dicdataStoreState: state
+                ).result.prevs.map(\.totalValue).max(count: nBest)
+                let actual = kanaKanji.kana2lattice_all_with_prefix_constraint(
+                    composingText,
+                    N_best: nBest,
+                    constraint: Kana2Kanji.PrefixConstraint([]),
+                    dicdataStoreState: state
+                ).result.prevs.map(\.totalValue).max(count: nBest)
+                XCTAssertEqual(expected.count, nBest, keys)
+                XCTAssertEqual(actual, expected, "\(keys) N_best \(nBest)")
+            }
         }
     }
 }
