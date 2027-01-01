@@ -20,6 +20,8 @@ package struct llama_context_params {
     package var no_perf: Bool
     /// 同時に保持するシーケンスの最大数 (実llama.cppの同名設定に対応するモック)
     package var n_seq_max: UInt32
+    /// 全シーケンスで1つのKVキャッシュを共有するかどうか (実llama.cppの同名設定に対応するモック)
+    package var kv_unified: Bool
 }
 /// フラッシュアテンション種別の型 (実llama.cppの同名型に対応するモック)
 package typealias llama_flash_attn_type = Int32
@@ -109,6 +111,11 @@ package func llama_token_to_piece(_: llama_vocab, _: llama_token, _: UnsafeMutab
 
 package func llama_decode(_: llama_context, _: llama_batch) -> Int { unimplemented() }
 package func llama_get_logits(_: llama_context) -> UnsafeMutablePointer<Float>? { unimplemented() }
+/// 指定した行のロジットを返す (実llama.cppの同名関数に対応するモック)
+///
+/// - Note: [Hazkey Community Patch]
+///   誤字訂正の表記の採点
+package func llama_get_logits_ith(_: llama_context, _: Int32) -> UnsafeMutablePointer<Float>? { unimplemented() }
 /// 実行中の計算の完了を待つ (実llama.cppの同名関数に対応するモック)
 ///
 /// - Note: [Hazkey Community Patch]

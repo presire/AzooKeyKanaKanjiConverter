@@ -183,6 +183,10 @@ public final class KanaKanjiConverter {
     private var zenzaiPersonalization: (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)?
     public private(set) var zenzStatus: String = ""
     private var dicdataStoreState: DicdataStoreState
+    /// 誤字訂正の案の採点に使用する語 (辞書が変わった時は捨てる)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    private var readingVariantDictionary: ReadingVariantDictionary?
     /// 変換要求の呼び出し深さ (計測有効時のみ更新する)
     ///
     /// - Note: [Hazkey Community Patch]
@@ -867,6 +871,77 @@ public final class KanaKanjiConverter {
         return uniqueStableCandidates + additionalCandidates
     }
 
+    /// 元の読みと、その一部を書き換えた読みの、辞書の最良の値をまとめて返す
+    ///
+    /// 1打鍵違いの多数の読みから、変換する価値のあるものを選ぶために使用する
+    ///
+    /// 値は同じ呼び出しの中の比較にのみ使用でき、変換結果の値とは一致しない。組成と学習の状態は変えない
+    ///
+    /// - Parameters:
+    ///   - base: 元の読み
+    ///   - edits: 元の読みの一部の書き換え
+    /// - Returns: 元の読みの値と、editsと同じ順の値 (つながる経路が無い場合は負の無限大)
+    /// - Note: [Hazkey Community Patch]
+    public func readingVariantValues(base: String, edits: [ReadingEdit]) -> (base: Float, edits: [Float]) {
+        let dictionary = self.readingVariantDictionary
+            ?? ReadingVariantDictionary(store: self.converter.dicdataStore, state: self.dicdataStoreState)
+        self.readingVariantDictionary = dictionary
+        dictionary.trimIfNeeded()
+        var values = ReadingVariantValues(base: base, dictionary: dictionary)
+        return (Float(values.baseValue), edits.map { Float(values.value(of: $0)) })
+    }
+
+    /// 動的ユーザ辞書から、指定した読みに完全一致する語を返す
+    ///
+    /// - Parameter exactReadings: 完全一致で探す読みの一覧 (カタカナ)
+    /// - Returns: ユーザ辞書の語の一覧
+    /// - Note: [Hazkey Community Patch]
+    public func dynamicUserDictionaryEntries(exactReadings: [String]) -> [DicdataElement] {
+        exactReadings.flatMap { self.converter.dicdataStore.getMatchDynamicUserDict($0, state: self.dicdataStoreState) }
+    }
+
+    /// 学習メモリから、指定した読みに完全一致する語を学習回数とともに返す
+    ///
+    /// 未永続化の学習も含む。学習データのLOUDSを使用したポイント照会のため、打鍵ごとに多数の読みを渡せる
+    ///
+    /// 学習データの保存先はrequestCandidates(_:options:)の内部で遅延適用されるため、変換要求の後に呼ぶ必要がある
+    ///
+    /// - Parameter exactReadings: 完全一致で探す読みの一覧 (カタカナ)
+    /// - Returns: 学習した語の一覧 (学習が無効な場合は空)
+    /// - Throws: 学習データが停止中の場合、破損している場合
+    /// - Note: [Hazkey Community Patch]
+    public func learningMemoryEntries(exactReadings: [String]) throws -> [LearningMemoryEntry] {
+        try self.dicdataStoreState.learningMemoryEntries(exactReadings: exactReadings)
+    }
+
+    /// 1回に採点できる表記の数
+    /// - Note: [Hazkey Community Patch]
+    public static let surfaceScoreCapacity = ZenzSurfaceScorer.capacity
+
+    /// 前後の文脈の中での表記の自然さを、読みを使わずにニューラルモデルで採点する
+    ///
+    /// 主変換のキャッシュと変換結果は変えない
+    ///
+    /// - Parameters:
+    ///   - surfaces: 採点する表記 (2件以上surfaceScoreCapacity件以下)
+    ///   - leftContext: 表記の左の文脈
+    ///   - rightContext: 表記の右の文脈
+    ///   - zenzaiMode: 変換と同じニューラル変換の設定
+    /// - Returns: 表記ごとの点 (ニューラル変換が無効・再帰型モデル・長すぎる文・推論の失敗ではnil)
+    /// - Note: [Hazkey Community Patch]
+    public func surfaceScores(
+        _ surfaces: [String],
+        leftContext: String,
+        rightContext: String,
+        zenzaiMode: ConvertRequestOptions.ZenzaiMode
+    ) -> [SurfaceScore]? {
+        guard zenzaiMode.enabled,
+              let model = self.getModel(modelURL: zenzaiMode.weightURL, deviceConfig: zenzaiMode.deviceConfig, backend: zenzaiMode.backend) else {
+            return nil
+        }
+        return model.surfaceScores(surfaces, leftContext: leftContext, rightContext: rightContext)
+    }
+
     /// Zenzaiモデルを取得する
     ///
     /// 要求された重みとデバイス構成がキャッシュと一致すれば再利用し、異なる構成が要求された場合は再作成する
@@ -1089,6 +1164,7 @@ public final class KanaKanjiConverter {
         // 訂正語の検索用の辞書は前のユーザ辞書の内容を持つため作り直す
         if forceReload || newURL != self.dicdataStoreState.userDictionaryURL {
             self.checkpointDictionary = nil
+            self.readingVariantDictionary = nil
         }
         self.dicdataStoreState.updateUserDictionaryURL(newURL, forceReload: forceReload)
     }
@@ -1152,6 +1228,7 @@ public final class KanaKanjiConverter {
     ///
     /// 利用者が明示的に受け入れた予測候補と、学習用の直前の確定語のみ保持する
     private func invalidateDictionaryDependentCaches() {
+        self.readingVariantDictionary = nil
         self.purgeZenzaiMemoizationCache()
         self.sessions = self.sessions.mapValues { state in
             var next = state

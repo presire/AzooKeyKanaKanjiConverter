@@ -334,6 +334,32 @@ final class LearningMemoryTests: XCTestCase {
         )
     }
 
+    /// 読みの照会が、保存前と保存済みの学習回数を合計して返すことを検証する
+    ///
+    /// - Note: [Hazkey Community Patch]
+    func testLearningMemoryEntriesForExactReadingsSumCounts() throws {
+        let dir = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let state = DicdataStore(dictionaryURL: Self.resourceURL).prepareState()
+        state.updateLearningConfig(self.getConfigForMemoryTest(memoryURL: dir))
+        func element(_ word: String, _ ruby: String) -> DicdataElement {
+            .init(word: word, ruby: ruby, cid: CIDData.固有名詞.cid, mid: MIDData.一般.mid, value: -10)
+        }
+        func counts(_ readings: [String]) throws -> [String: UInt8] {
+            Dictionary(uniqueKeysWithValues: try state.learningMemoryEntries(exactReadings: readings).map { ($0.data.word, $0.count) })
+        }
+        // 節の番号と件数の対応を確かめるため、読みの接頭辞が重なる語も保存する
+        for (word, ruby) in [("アビバ", "アビバ"), ("阿毘場", "アビバ"), ("アビ", "アビ"), ("藍", "アイ")] {
+            try persistElement(word: word, ruby: ruby, cid: CIDData.固有名詞.cid, into: state)
+        }
+        XCTAssertEqual(try counts(["アビバ", "アイ", "ウエ", "🍣", ""]), ["アビバ": 1, "阿毘場": 1, "藍": 1])
+
+        state.learningMemoryManager.update(data: [element("アビバ", "アビバ")])
+        state.learningMemoryManager.update(data: [element("上", "ウエ")])
+        XCTAssertEqual(try counts(["アビバ", "ウエ"]), ["アビバ": 2, "阿毘場": 1, "上": 1])
+        XCTAssertEqual(try counts(["アビ"]), ["アビ": 1])
+    }
+
     /// 永続化していない読みの照会を空で返すことを検証する
     ///
     /// 照合表に無い文字は読み出し前に棄却し、未登録の読みと空の指定も空になる

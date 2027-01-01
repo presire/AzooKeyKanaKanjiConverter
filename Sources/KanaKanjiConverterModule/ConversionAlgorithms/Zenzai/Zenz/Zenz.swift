@@ -380,6 +380,16 @@ package final class Zenz {
         }
     }
 
+    /// 前後の文脈の中での表記の自然さを採点する (ZenzContext.surfaceScores参照)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   誤字訂正の表記の採点
+    func surfaceScores(_ surfaces: [String], leftContext: String, rightContext: String) -> [SurfaceScore]? {
+        self.inferenceLock.withLock {
+            self.zenzContext?.surfaceScores(surfaces, leftContext: leftContext, rightContext: rightContext)
+        }
+    }
+
     func predictNextInputText(
         leftSideContext: String,
         composingText: String,

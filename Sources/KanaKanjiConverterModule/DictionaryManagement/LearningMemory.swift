@@ -167,6 +167,45 @@ struct LongTermLearningMemory {
             }
             return blocks
         }
+
+        /// 指定したノードのメタデータのみを読み出す (語の無いノードは結果に含めない)
+        ///
+        /// - Parameters:
+        ///   - nodeIndices: ノード番号の一覧
+        ///   - data: メタデータファイル全体のバイナリ
+        /// - Returns: ノード番号ごとのメタデータ
+        /// - Throws: 壊れた内容の場合はLearningMemoryEnumerationErrorのmalformedMetadata
+        ///
+        /// - Note: [Hazkey Community Patch]
+        static func read(at nodeIndices: Set<Int>, from data: Data) throws -> [Int: MetadataBlock] {
+            guard let last = nodeIndices.max() else {
+                return [:]
+            }
+            return try data.withUnsafeBytes { buffer in
+                var offset = MemoryLayout<UInt32>.size
+                guard buffer.count >= offset, last < Int(buffer.loadUnaligned(as: UInt32.self)) else {
+                    throw LearningMemoryEnumerationError.malformedMetadata
+                }
+                var blocks: [Int: MetadataBlock] = [:]
+                for index in 0 ... last {
+                    guard offset < buffer.count else {
+                        throw LearningMemoryEnumerationError.malformedMetadata
+                    }
+                    let start = offset + MemoryLayout<UInt8>.size
+                    let itemCount = Int(buffer[offset])
+                    offset = start + itemCount * MemoryLayout<MetadataElement>.size
+                    guard offset <= buffer.count else {
+                        throw LearningMemoryEnumerationError.malformedMetadata
+                    }
+                    if itemCount > 0, nodeIndices.contains(index) {
+                        blocks[index] = .init(metadata: (0 ..< itemCount).map {
+                            buffer.loadUnaligned(fromByteOffset: start + $0 * MemoryLayout<MetadataElement>.size, as: MetadataElement.self)
+                        })
+                    }
+                }
+                return blocks
+            }
+        }
     }
 
     fileprivate struct DataBlock {
@@ -304,6 +343,48 @@ struct LongTermLearningMemory {
         return keys
     }
 
+    /// 永続化済み学習メモリから、指定した読みに完全一致する語を学習回数とともに取得する
+    ///
+    /// どの読みも学習した語の先頭と一致しない場合は、メタデータとシャードを読み出さない
+    ///
+    /// - Parameters:
+    ///   - directoryURL: 学習データの置き場
+    ///   - louds: 変換経路が持つ学習データのLOUDS
+    ///   - exactReadings: 読みの文字ID列の一覧
+    /// - Returns: 学習した語の一覧
+    /// - Throws: 停止中や壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
+    static func learningMemoryEntries(
+        directoryURL: URL,
+        louds: LOUDS,
+        exactReadings: some Sequence<[UInt8]>
+    ) throws -> [LearningMemoryEntry] {
+        guard !fileExist(pauseFileURL(directoryURL: directoryURL)) else {
+            throw LearningMemoryEnumerationError.pausedSnapshot
+        }
+        let nodeIndices = Set(exactReadings.lazy.compactMap { louds.searchNodeIndex(chars: $0) })
+        guard !nodeIndices.isEmpty else {
+            return []
+        }
+        let metadata = try Data(contentsOf: metadataFileURL(asTemporaryFile: false, directoryURL: directoryURL))
+        let blocksByShard = Dictionary(grouping: try MetadataBlock.read(at: nodeIndices, from: metadata)) { $0.key >> DictionaryBuilder.shardShift }
+        return try blocksByShard.flatMap { shardIndex, blocks in
+            let shard = try Data(contentsOf: loudsTxt3FileURL("\(shardIndex)", asTemporaryFile: false, directoryURL: directoryURL))
+            return try blocks.flatMap { nodeIndex, block in
+                let data = LOUDS.parseLoudstxt3Binary(binary: shard, indices: [nodeIndex & DictionaryBuilder.localMask])
+                guard data.count == block.metadata.count else {
+                    throw LearningMemoryEnumerationError.inconsistentSnapshot
+                }
+                return zip(data, block.metadata).map(self.entry)
+            }
+        }
+    }
+
+    fileprivate static func entry(data: DicdataElement, metadata: MetadataElement) -> LearningMemoryEntry {
+        .init(data: data, count: metadata.count, lastUsed: self.date(for: metadata.lastUsedDay), lastUpdated: self.date(for: metadata.lastUpdatedDay))
+    }
+
     /// 永続化済み学習メモリを指定範囲のみ列挙する
     ///
     /// 末尾まで走査して件数の整合性を確認する
@@ -432,14 +513,7 @@ struct LongTermLearningMemory {
                 }
                 for (element, elementMetadata) in zip(data, metadata) {
                     if pageRange.contains(rowIndex) {
-                        entries.append(
-                            .init(
-                                data: element,
-                                count: elementMetadata.count,
-                                lastUsed: date(for: elementMetadata.lastUsedDay),
-                                lastUpdated: date(for: elementMetadata.lastUpdatedDay)
-                            )
-                        )
+                        entries.append(self.entry(data: element, metadata: elementMetadata))
                     }
                     rowIndex += 1
                 }
@@ -995,6 +1069,20 @@ struct TemporalLearningMemoryTrie {
         return true
     }
 
+    /// 読みが完全一致する語を学習回数とともに取得する
+    ///
+    /// - Note: [Hazkey Community Patch]
+    fileprivate func entries(chars: [UInt8]) -> [LearningMemoryEntry] {
+        var index = 0
+        for char in chars {
+            guard let nextIndex = self.nodes[index].children[char] else {
+                return []
+            }
+            index = nextIndex
+        }
+        return self.nodes[index].dataIndices.map { LongTermLearningMemory.entry(data: self.dicdata[$0], metadata: self.metadata[$0]) }
+    }
+
     func perfectMatch(chars: [UInt8]) -> [DicdataElement] {
         var index = 0
         for char in chars {
@@ -1225,6 +1313,36 @@ final class LearningManager {
             )
         }
         return keys
+    }
+
+    /// 指定した読みに完全一致する学習した語を、学習回数とともに取得する
+    ///
+    /// 永続化前と永続化済みの学習に同じ語がある場合は、学習回数を合計して1件にまとめる
+    ///
+    /// - Parameters:
+    ///   - exactReadings: 完全一致で探す読みの一覧
+    ///   - louds: 変換経路が持つ学習データのLOUDS (永続化済みの学習が無い場合はnil)
+    ///   - memoryURL: 学習データの置き場
+    /// - Returns: 学習した語の一覧 (学習が無効な場合は空)
+    /// - Throws: 停止中や壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
+    func learningMemoryEntries(exactReadings: [String], louds: LOUDS?, memoryURL: URL) throws -> [LearningMemoryEntry] {
+        guard self.enabled else {
+            return []
+        }
+        // 未知文字を含む読みは木に存在し得ない
+        let readings = Set(exactReadings.lazy.filter { !$0.isEmpty }.compactMap { Self.keyToChars($0, char2UInt8: self.char2UInt8) })
+        let persisted = try louds.map {
+            try LongTermLearningMemory.learningMemoryEntries(directoryURL: memoryURL, louds: $0, exactReadings: readings)
+        } ?? []
+        var entries: [LearningMemoryKey: LearningMemoryEntry] = [:]
+        for entry in persisted + readings.flatMap({ self.temporaryMemory.entries(chars: $0) }) {
+            let key = LearningMemoryKey(reading: entry.data.ruby, word: entry.data.word, lcid: entry.data.lcid, rcid: entry.data.rcid)
+            let known = entries[key]?.count ?? 0
+            entries[key] = .init(data: entry.data, count: known + min(.max - known, entry.count), lastUsed: entry.lastUsed, lastUpdated: entry.lastUpdated)
+        }
+        return Array(entries.values)
     }
 
     func movingTowardPrefixSearchOnTemporaryMemory(charIDs: [UInt8], depth: Range<Int> = 0 ..< .max) -> (dicdata: [Int: [DicdataElement]], availableMaxIndex: Int) {

@@ -278,6 +278,24 @@ package final class DicdataStoreState {
         try self.learningMemoryManager.learningMemoryEntriesSinglePass(limit: limit)
     }
 
+    /// 指定した読みに完全一致する学習した語を、学習回数とともに取得する
+    ///
+    /// - Parameter exactReadings: 完全一致で探す読みの一覧
+    /// - Returns: 学習した語の一覧 (学習が無効な場合は空)
+    /// - Throws: 停止中や壊れた内容の場合は列挙時のエラー
+    ///
+    /// - Note: [Hazkey Community Patch]
+    func learningMemoryEntries(exactReadings: [String]) throws -> [LearningMemoryEntry] {
+        guard let memoryURL = self.memoryURL else {
+            return []
+        }
+        return try self.learningMemoryManager.learningMemoryEntries(
+            exactReadings: exactReadings,
+            louds: self.loadMemoryLOUDSIfNeeded(),
+            memoryURL: memoryURL
+        )
+    }
+
     /// 指定した読みに完全一致する永続化済み学習エントリのキーを取得する
     ///
     /// 全件列挙ではなく読みごとのポイント照会で求めるため、候補注釈や個別削除が高速に動作する

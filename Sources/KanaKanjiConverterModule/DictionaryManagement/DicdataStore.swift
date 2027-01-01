@@ -148,7 +148,7 @@ public final class DicdataStore {
     ///  - TODO: make this value as an option
     public let threshold: PValue = -17
     private let midCount = 502
-    private let cidCount = 1319
+    let cidCount = 1319
 
     private let dictionaryURL: URL
 
@@ -505,6 +505,18 @@ public final class DicdataStore {
             self.importedLoudses.insert(query)
             debug("Error: IDが「\(identifier) (query: \(query))」のloudsファイルの読み込みに失敗しました。IDに対する辞書データが存在しないことが想定される場合はこのエラーは深刻ではありませんが、そうでない場合は深刻なエラーの可能性があります。")
             return nil
+        }
+    }
+
+    /// 指定した文字で始まる語を引く辞書を返す (学習と動的ユーザ辞書を除く)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   誤字訂正の案の採点で、辞書の木を直接たどるために使用する
+    func wordSearchLOUDS(startingWith first: Character, state: DicdataStoreState) -> [(identifier: String, louds: LOUDS)] {
+        let supplementalKeys = self.supplementalSources.lazy.filter { self.supplementalSourceIsUsable($0, state: state) }
+            .map { Self.supplementalQuery(String(first), sourceID: $0.id) }
+        return ([String(first), "user"] + supplementalKeys).compactMap { key in
+            self.loadLOUDS(query: key, state: state).map { (key, $0) }
         }
     }
 

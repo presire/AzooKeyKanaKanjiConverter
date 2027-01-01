@@ -12,6 +12,20 @@ enum ZenzPromptBuilder {
         self.inputTag + reading.toKatakana() + self.outputTag + surface
     }
 
+    /// 読みを使わずに表記の自然さを採点するための文字列を構築する
+    ///
+    /// 右の文脈は専用のタグを使わずに表記の直後へ続けるため、右文脈のタグに対応しないモデルでも使用できる
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   誤字訂正の表記の採点
+    static func surfacePrompt(surface: String, leftContext: String, rightContext: String) -> String {
+        self.contextTag + self.trimmedContext(leftContext, maxLength: nil) + surface
+            + rightContext.prefix { !$0.isNewline }.prefix(self.surfaceRightContextLength)
+    }
+
+    /// 表記の採点に使用する右の文脈の文字数 (表記から離れるほど差が付かないため短くする)
+    private static let surfaceRightContextLength = 10
+
     private static func trimmedContext(_ context: String, maxLength: Int?) -> String {
         guard !context.isEmpty else {
             return ""

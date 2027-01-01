@@ -1409,6 +1409,16 @@ final class ZenzContext {
     /// - Note: [Hazkey Community Patch]
     ///   Nagamochiの読みの状態の先読み
     private var readingComposition: UInt64?
+    /// 誤字訂正の表記の採点に使用する専用のコンテキスト (最初の採点で作成する)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   誤字訂正の表記の採点
+    private var surfaceScorer: ZenzSurfaceScorer?
+    /// 専用のコンテキストを作成できなかったか (打鍵のたびに作成を繰り返さない)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   誤字訂正の表記の採点
+    private var surfaceScorerIsUnavailable = false
 
     /// 共有モデルと構築済みコンテキストからZenzContextを作成する
     ///
@@ -1440,6 +1450,12 @@ final class ZenzContext {
     }
 
     deinit {
+        // [Hazkey Community Patch]
+        // 採点用のコンテキストは、共有CPUスレッドプールを返却する前に切り離して解放する
+        if let surfaceScorer = self.surfaceScorer {
+            Self.detachCPUThreadPool(self.cpuThreadPool, from: surfaceScorer.context)
+        }
+        self.surfaceScorer = nil
         Self.detachCPUThreadPool(self.cpuThreadPool, from: self.context)
         llama_batch_free(self.batch)
         llama_free(context)
@@ -2908,6 +2924,55 @@ final class ZenzContext {
             reusedRows: reusedRows,
             freshRows: freshStart < tokens.count ? llama_get_logits(context) : nil
         )
+    }
+
+    /// 前後の文脈の中での表記の自然さを、読みを使わずに採点する
+    ///
+    /// 値は渡した表記どうしの差のみに意味がある
+    ///
+    /// - Parameters:
+    ///   - surfaces: 採点する表記 (2件以上ZenzSurfaceScorer.capacity件以下)
+    ///   - leftContext: 表記の左の文脈
+    ///   - rightContext: 表記の右の文脈
+    /// - Returns: 表記ごとの点 (再帰型モデル・長すぎる文・推論の失敗ではnil)
+    ///
+    /// - Note: [Hazkey Community Patch]
+    ///   誤字訂正の表記の採点
+    func surfaceScores(_ surfaces: [String], leftContext: String, rightContext: String) -> [SurfaceScore]? {
+        guard !self.isRecurrent, let scorer = self.preparedSurfaceScorer() else {
+            return nil
+        }
+        let hasRightContext = rightContext.first.map { !$0.isNewline } ?? false
+        let endingTokens = hasRightContext ? [] : self.encode("。", addBOS: false)
+        return scorer.scores(of: surfaces.map {
+            self.encode(ZenzPromptBuilder.surfacePrompt(surface: $0, leftContext: leftContext, rightContext: rightContext), addBOS: !self.isJinenModel)
+        }, endingToken: endingTokens.count == 1 ? endingTokens[0] : nil)
+    }
+
+    private func preparedSurfaceScorer() -> ZenzSurfaceScorer? {
+        if self.surfaceScorer != nil || self.surfaceScorerIsUnavailable {
+            return self.surfaceScorer
+        }
+        var params = Self.ctx_params(deviceConfig: self.currentDeviceConfig)
+        params.n_seq_max = UInt32(ZenzSurfaceScorer.sequenceCount)
+        params.kv_unified = true
+        #if ZenzaiCPU
+        params.offload_kqv = false
+        #endif
+        guard let context = llama_init_from_model(self.sharedModel.model, params) else {
+            NSLog("Could not create the context for scoring typo corrections")
+            self.surfaceScorerIsUnavailable = true
+            return nil
+        }
+        Self.attachCPUThreadPool(
+            self.cpuThreadPool,
+            poolThreadCount: self.cpuThreadPoolThreadCount,
+            contextThreadCount: params.n_threads,
+            to: context
+        )
+        let scorer = ZenzSurfaceScorer(context: context, vocabSize: self.vocabSize, maxTokenCount: Int(params.n_batch))
+        self.surfaceScorer = scorer
+        return scorer
     }
 
     func normalizeForModel(_ text: String) -> String {
